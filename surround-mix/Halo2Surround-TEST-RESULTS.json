@@ -1,0 +1,116 @@
+{
+  "version": "0.1",
+  "created_utc": "2026-11-02T21:40:27.921049+00:00",
+  "proxy_sha256": "85c86ae50d4177fb37006e1ee20018c1e15c0681df117f7d2e207c24be399cdf",
+  "original_sha256": "cd133a07cf8f804b373b76cbef02652e7fb71d75f603d4923c090dc2aed33142",
+  "original_exports_preserved": 394,
+  "x64_static_cpp_runtime": "passed",
+  "imports": [
+    "USER32.dll",
+    "KERNEL32.dll"
+  ],
+  "gain_tests": "PASS: 5.1/7.1 routing, center/bass preservation, energy normalization, silent sends, invalid inputs, 10,000 randomized gain cases.",
+  "isolated_real_miles_tests": {
+    "tests": [
+      {
+        "layout": 2,
+        "speaker_ids": [
+          0,
+          1
+        ],
+        "driver": "passed",
+        "float_forwarding": "passed",
+        "five_argument_forwarding": "passed",
+        "unsupported_host_passthrough": "passed"
+      },
+      {
+        "layout": 6,
+        "speaker_ids": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "driver": "passed",
+        "float_forwarding": "passed",
+        "five_argument_forwarding": "passed",
+        "unsupported_host_passthrough": "passed"
+      },
+      {
+        "layout": 8,
+        "speaker_ids": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          9,
+          10
+        ],
+        "driver": "passed",
+        "float_forwarding": "passed",
+        "five_argument_forwarding": "passed",
+        "unsupported_host_passthrough": "passed"
+      }
+    ],
+    "native_tuned_routing_hresult": "0x00000000",
+    "status": {
+      "version": "0.1",
+      "active": false,
+      "surround_reverb_db": 2.0,
+      "requests": 6,
+      "changes": 2
+    }
+  },
+  "campaign_classic": "pending",
+  "campaign_anniversary": "pending",
+  "subjective_improvement": "unverified",
+  "whole_game_clipping_and_stability": "unverified",
+  "installer_roundtrip": "install, idempotent reinstall, exact original restore: passed",
+  "deployment": {
+    "installed_utc": "2026-11-02T21:40:59.356371+00:00",
+    "targets": [
+      {
+        "directory": "%USERPROFILE%\\Documents\\H2AStutterFix\\halo2",
+        "proxy_checksum_verified": true,
+        "original_backup_checksum_verified": true
+      },
+      {
+        "directory": "F:\\SteamLibrary\\steamapps\\common\\Halo The Master Chief Collection\\halo2",
+        "proxy_checksum_verified": true,
+        "original_backup_checksum_verified": true
+      }
+    ],
+    "other_game_files_preserved": true,
+    "protected_files_checked": [
+      "F:\\SteamLibrary\\steamapps\\common\\Halo The Master Chief Collection\\halo2\\halo2.dll",
+      "F:\\SteamLibrary\\steamapps\\common\\Halo The Master Chief Collection\\halo2\\mss64dsp.flt",
+      "F:\\SteamLibrary\\steamapps\\common\\Halo The Master Chief Collection\\MCC\\Binaries\\Win64\\H2AStutterFix.ini",
+      "F:\\SteamLibrary\\steamapps\\common\\Halo The Master Chief Collection\\MCC\\Binaries\\Win64\\dxgi.dll",
+      "F:\\SteamLibrary\\steamapps\\common\\Halo The Master Chief Collection\\MCC\\Binaries\\Win64\\ReShade.ini",
+      "F:\\SteamLibrary\\steamapps\\common\\Halo The Master Chief Collection\\MCC\\Binaries\\Win64\\ReShadePreset.ini"
+    ],
+    "already_missing_before_install": [
+      "F:\\SteamLibrary\\steamapps\\common\\Halo The Master Chief Collection\\MCC\\Binaries\\Win64\\version.dll"
+    ],
+    "gameplay_test": "pending"
+  },
+  "live_routing": {
+    "observed_utc": "2026-11-02T21:43:14.482767+00:00",
+    "process_pid": 45928,
+    "native_log": [
+      "Halo2Surround 0.1: active; rear/front wet difference +2.00 dB; direct audio preserved.",
+      "Miles driver: rate=44100 bits=16 requested_layout=16 flags=1 opened=yes",
+      "Miles driver: rate=44100 bits=16 requested_layout=16 flags=1 opened=yes",
+      "Reverb routing: device_channels=8 entries=8 wet: 0:1.0000->0.8482 1:1.0000->0.8482 2:0.0000->0.0000 3:1.0000->1.0000 4:1.0000->1.0678 5:1.0000->1.0678 9:1.0000->1.0678 10:1.0000->1.0678 ; dry unchanged",
+      "Reverb routing: device_channels=8 entries=8 wet: 0:1.0000->0.8482 1:1.0000->0.8482 2:0.0000->0.0000 3:1.0000->1.0000 4:1.0000->1.0678 5:1.0000->1.0678 9:1.0000->1.0678 10:1.0000->1.0678 ; dry unchanged"
+    ],
+    "result": "mod active; both 8-channel Miles drivers configured successfully",
+    "audio_mode": "not yet confirmed by user",
+    "subjective_quality": "pending",
+    "audio_clipping_measurement": "not performed"
+  }
+}
