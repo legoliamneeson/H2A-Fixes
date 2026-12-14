@@ -1,6 +1,6 @@
 /*
  * Windows Spatial Audio (ISpatialAudioClient / Dolby Atmos for Home Theater)
- * 3D Dynamic Object + 7.1 Static Bed Bridge for BioShock Remastered.
+ * 3D Dynamic Object + 7.1.4 Static Bed Bridge for Halo 2 Anniversary.
  */
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
@@ -248,7 +248,7 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
 
     hr = ISpatialAudioClient_GetMaxDynamicObjectCount(sac, &max_dyn);
     if (FAILED(hr) || max_dyn == 0) {
-        alog("[SpatialAtmos] Spatial Sound / Dolby Atmos not active on default device (maxDyn=%u, hr=0x%08lx); falling back to normal FMOD output",
+        alog("[SpatialAtmos] Spatial Sound / Dolby Atmos not active on default device (maxDyn=%u, hr=0x%08lx); falling back to normal Miles output",
              (unsigned)max_dyn, (unsigned long)hr);
         goto fail;
     }
@@ -519,7 +519,7 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
         }
 
         LONG generation[ATMOS_MAX_DYN];
-        unsigned rendered = 0;
+        BYTE rendered[ATMOS_MAX_DYN] = {0};
         /* 2. Dynamic 3D Atmos objects (with vertical height!) */
         for (i = 0; i < (int)max_dyn; i++) {
             AtmosObjBuf *o = &g_objs[i];
@@ -602,7 +602,7 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                     }
                     if (copy > 0 && generation[i] == o->generation) {
                         InterlockedExchange(&o->rd, rd + (LONG)copy);
-                        if (positioned && copy == frames) rendered |= 1u << i;
+                        if (positioned && copy == frames) rendered[i] = 1;
                     }
                 }
 
@@ -619,12 +619,12 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
             }
         }
 
-        if (FAILED(ISpatialAudioObjectRenderStream_EndUpdatingAudioObjects(stream))) rendered = 0;
+        if (FAILED(ISpatialAudioObjectRenderStream_EndUpdatingAudioObjects(stream))) memset(rendered, 0, sizeof rendered);
         {
             DWORD now = GetTickCount();
             for (i = 0; i < (int)max_dyn; i++) {
                 g_objs[i].rendered_generation = generation[i];
-                InterlockedExchange(&g_objs[i].rendered_ms, (rendered & (1u << i)) ? (LONG)now : 0);
+                InterlockedExchange(&g_objs[i].rendered_ms, rendered[i] ? (LONG)now : 0);
             }
             if (now - g_stat_last_ms >= 5000) {
                 g_stat_last_ms = now;

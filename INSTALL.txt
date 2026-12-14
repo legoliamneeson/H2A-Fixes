@@ -1,0 +1,27 @@
+MCC spatial audio package for Windows x64
+Halo 2 Anniversary v3.11 | H2A Stutter Fix 1.4.1 | Halo 4 Atmos v0.20
+
+INSTALL
+
+1. Close MCC. Back up existing files matching the folders in this ZIP.
+2. For Halo 2, rename the original halo2\mss64.dll to mss64_orig.dll before copying. If upgrading, keep the original mss64_orig.dll. Never rename a proxy to the original filename. Restore stock files first if unsure.
+3. For Halo 4, use an existing 64-bit ReShade installation with add-on support. ReShade is not bundled.
+4. Copy the halo2 and MCC folders into the game root. Preserve custom INI files if upgrading. Read the included stutter fix notes before enabling it.
+5. Select Dolby Atmos for home theater in Windows on a supported output. Use offline campaign with anti-cheat disabled.
+
+HOW IT WORKS
+
+Halo 2 uses a Miles proxy. It tracks the position of mono sounds relative to the listener and combines them with the game's speaker mix, filtered overhead ambience and protected center dialogue. It reserves eight additional center recovery voices.
+Halo 4 reads separate Wwise sounds before the final mix, checks which banks are loaded, and directs elevated audio to Windows Spatial Sound.
+
+Each mod supports up to 128 positional voices. Windows determines the dynamic object budget. Other voices share fixed speaker channels. The game engines and content determine which sounds have positions.
+
+Halo 4 controls in gameplay
+F6  Toggle overheads only
+F7  Toggle spatial processing
+F8  Switch elevation strength
+F9  Mark the log
+
+UNINSTALL
+
+Close MCC, remove the files you copied and restore backups. For a fresh Halo 2 installation, remove the proxy and rename mss64_orig.dll back to mss64.dll. Do not delete the original game library.

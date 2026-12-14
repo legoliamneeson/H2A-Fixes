@@ -1032,7 +1032,7 @@ typedef struct {
     int            tap_attached;
 } H2AtmosSlot;
 
-#define H2_HIST_N 64
+#define H2_HIST_N ATMOS_POSITIONAL_VOICES
 static Calc3dHist  g_3d_hist[H2_HIST_N];
 static volatile LONG g_3d_hist_wr;
 static H2AtmosSlot g_h2_slots[ATMOS_MAX_VOICES];
@@ -1586,7 +1586,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         _snprintf(g_log, MAX_PATH, "%smss64_tweaks.log", g_dir);
         load_config();
         AddVectoredExceptionHandler(1, crash_handler);
-        logf_raw("mss64 spatial proxy v3.10 loaded from %s (tweaks %s)", g_dir, cfg.enabled ? "ENABLED" : "disabled");
+        logf_raw("mss64 spatial proxy v3.11 loaded from %s (tweaks %s)", g_dir, cfg.enabled ? "ENABLED" : "disabled");
         {
             char exe[MAX_PATH] = "?";
             GetModuleFileNameA(NULL, exe, MAX_PATH);

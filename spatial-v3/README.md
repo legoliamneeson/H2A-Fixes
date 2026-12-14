@@ -1,6 +1,6 @@
-# Halo 2 Anniversary Spatial Proxy v3.10
+# Halo 2 Anniversary Spatial Proxy v3.11
 
-This build supports up to 64 positional voices, including up to 16 Windows dynamic objects, plus eight center backup voices. It keeps the original mix available when overhead rendering drops out.
+This build supports up to 128 positional voices plus eight center backup voices. It uses the Windows dynamic object limit up to 128. Additional positional voices share the 7.1.4 speaker channels. It keeps the original mix available when overhead rendering drops out.
 
 ## Installation
 

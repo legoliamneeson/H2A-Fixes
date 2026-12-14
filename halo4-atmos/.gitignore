@@ -1,0 +1,8 @@
+__pycache__/
+*.obj
+*.exp
+*.lib
+*.exe
+/native/*.addon64
+/*.csv
+/h4_routes.inc
