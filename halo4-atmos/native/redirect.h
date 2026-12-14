@@ -93,7 +93,7 @@ struct Redirect {
         ++stats.low;
       if (ray.distance >= 40)
         ++stats.farAway;
-      const float up = std::clamp((ray.elevation - .07f) / (strong ? .18f : .40f), 0.f, 1.f);
+      const float up = std::clamp((ray.elevation - .07f) / (strong ? .34f : .45f), 0.f, 1.f);
       const float rangeGain =
           std::clamp((40.f - ray.distance) / 20.f, 0.f, 1.f);
       target = (authored ? .28f : .68f) * up * up * (3 - 2 * up) * rangeGain;

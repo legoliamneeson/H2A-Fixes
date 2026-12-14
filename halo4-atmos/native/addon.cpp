@@ -2,16 +2,45 @@
 #include "binding.h"
 #include "renderer.h"
 
+#ifndef H4_STANDALONE
 #include <reshade.hpp>
+#else
+#include "winhttp_tbl.h"
+#endif
 #include <bitset>
 #include <cmath>
 #include <cstdio>
 #include <share.h>
+#ifndef H4_STANDALONE
 extern "C" {
 __declspec(dllexport) const char *NAME = "Halo 4 Native Spatial Mix";
 __declspec(dllexport) const char *DESCRIPTION =
-    "Native Wwise overhead mix. F6 solos heights. F7 toggles spatial audio. F8 toggles stronger heights. F9 marks the log.";
+    "Native Wwise overhead mix.";
 }
+#else
+extern "C" void *g_wh_ptrs[WH_FWD_COUNT] = {};
+static HMODULE g_wh_real = nullptr;
+static INIT_ONCE g_wh_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK wh_load_real(PINIT_ONCE, PVOID, PVOID *) {
+  wchar_t sysdir[MAX_PATH]{};
+  if (GetSystemDirectoryW(sysdir, MAX_PATH)) {
+    wchar_t full[MAX_PATH]{};
+    _snwprintf_s(full, MAX_PATH, _TRUNCATE, L"%s\\winhttp.dll", sysdir);
+    g_wh_real = LoadLibraryW(full);
+  }
+  return TRUE;
+}
+
+extern "C" void *wh_resolve(int idx) {
+  if (idx < 0 || idx >= WH_FWD_COUNT) return nullptr;
+  InitOnceExecuteOnce(&g_wh_once, wh_load_real, nullptr, nullptr);
+  if (g_wh_real && !g_wh_ptrs[idx]) {
+    g_wh_ptrs[idx] = reinterpret_cast<void *>(GetProcAddress(g_wh_real, g_wh_names[idx]));
+  }
+  return g_wh_ptrs[idx];
+}
+#endif
 namespace {
 using namespace voicecheck;
 wchar_t path[MAX_PATH]{};
@@ -22,7 +51,7 @@ void logline(const char *format, ...) {
     return;
   SYSTEMTIME t;
   GetLocalTime(&t);
-  fprintf(f, "[%02u:%02u:%02u] H4 v0.20 ", t.wHour, t.wMinute, t.wSecond);
+  fprintf(f, "[%02u:%02u:%02u] H4 v0.21 ", t.wHour, t.wMinute, t.wSecond);
   va_list args;
   va_start(args, format);
   vfprintf(f, format, args);
@@ -183,6 +212,7 @@ struct Run {
       audit(now);
       DWORD pid = 0;
       GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+#ifdef H4_DEBUG_HOTKEYS
       bool soloDown = pid == GetCurrentProcessId() && (GetAsyncKeyState(VK_F6) & 0x8000);
       if (soloDown && !soloPressed) {
         if (h4mix::solo) {
@@ -221,6 +251,7 @@ struct Run {
         logline("F8 strong=%d", int(h4mix::stats.strong.load()));
       }
       heightPressed = heightDown;
+#endif
       if (pid == GetCurrentProcessId() && (h4mix::stats.enabled || now < h4mix::stats.fadeUntil.load()))
         h4mix::start(now);
       else
@@ -289,9 +320,7 @@ struct Run {
     }
   }
 };
-void present(reshade::api::command_queue *, reshade::api::swapchain *,
-             const reshade::api::rect *, const reshade::api::rect *, uint32_t,
-             const reshade::api::rect *) {
+void poll_once() {
   if (busy.test_and_set())
     return;
   struct Guard {
@@ -313,9 +342,43 @@ void present(reshade::api::command_queue *, reshade::api::swapchain *,
   run.tick(mod, now);
   FreeLibrary(mod);
 }
+
+#ifndef H4_STANDALONE
+void present(reshade::api::command_queue *, reshade::api::swapchain *,
+             const reshade::api::rect *, const reshade::api::rect *, uint32_t,
+             const reshade::api::rect *) {
+  poll_once();
+}
+#else
+std::atomic<bool> g_stop{false};
+HANDLE g_worker = nullptr;
+DWORD WINAPI worker_proc(LPVOID) {
+  logline("standalone winhttp.dll proxy started (no ReShade, debug hotkeys disabled)");
+  {
+    const wchar_t *extras[] = { L"HaloCEAtmos.dll", L"HaloXAudioAtmos.dll" };
+    for (const wchar_t *dll : extras) {
+      wchar_t p[MAX_PATH]{};
+      wcsncpy_s(p, path, _TRUNCATE);
+      auto slash = wcsrchr(p, L'\\');
+      if (slash && wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - p), dll) == 0) {
+        if (GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES) {
+          HMODULE hm = LoadLibraryW(p);
+          logline("%S load=%d", dll, hm != nullptr);
+        }
+      }
+    }
+  }
+  while (!g_stop.load()) {
+    poll_once();
+    Sleep(12);
+  }
+  return 0;
+}
+#endif
 } // namespace
 BOOL WINAPI DllMain(HMODULE self, DWORD reason, LPVOID) {
   if (reason == DLL_PROCESS_ATTACH) {
+    DisableThreadLibraryCalls(self);
     DWORD n = GetModuleFileNameW(self, path, MAX_PATH);
     if (!n || n >= MAX_PATH)
       return FALSE;
@@ -323,12 +386,25 @@ BOOL WINAPI DllMain(HMODULE self, DWORD reason, LPVOID) {
     if (!slash ||
         wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"H4Atmos.log"))
       return FALSE;
+#ifndef H4_STANDALONE
     if (!reshade::register_addon(self))
       return FALSE;
     reshade::register_event<reshade::addon_event::present>(present);
+#else
+    g_worker = CreateThread(nullptr, 0, worker_proc, nullptr, 0, nullptr);
+#endif
   } else if (reason == DLL_PROCESS_DETACH) {
+#ifndef H4_STANDALONE
     reshade::unregister_event<reshade::addon_event::present>(present);
     reshade::unregister_addon(self);
+#else
+    g_stop.store(true);
+    if (g_worker) {
+      WaitForSingleObject(g_worker, 500);
+      CloseHandle(g_worker);
+      g_worker = nullptr;
+    }
+#endif
   }
   return TRUE;
 }

@@ -1,12 +1,26 @@
-# MCC fixes for Halo 2 Anniversary and Halo 4
+# MCC Spatial Audio v3.12
 
-The combined package includes the Halo 2 stutter fix, Spatial Proxy v3.11 and Halo 4 Atmos v0.20. Follow [the installation guide](INSTALL.txt). Run `python package_mcc.py MCC-Spatial.zip` to create a new install ZIP.
+[Download the combined release](https://github.com/legoliamneeson/H2A-Fixes/releases/latest) and follow [the installation guide](INSTALL.txt). Extract outside the game, close MCC, and run the included Windows installer. Select the Steam game root. Run it again to restore your previous files. A manual layout is included.
+
+For Windows x64 offline campaign with anti-cheat disabled. Enable Windows Spatial Sound on a compatible playback device. The standalone loader requires no ReShade installation. Do not combine it with the earlier audio add-ons.
+
+| Campaign | Audio component |
+| --- | --- |
+| Halo CE | HaloCEAtmos.dll adds positional overhead audio to the existing mix. |
+| Halo 2 Anniversary | [Miles proxy v3.12](spatial-v3/README.md) with center dialogue recovery and optional [stutter fix 1.4.1](stutter/README.txt). |
+| Halo 3, ODST and Reach | HaloXAudioAtmos.dll uses XAudio positioning for height cues. |
+| Halo 4 | [Wwise v0.21](halo4-atmos/README.md) in the standalone winhttp.dll loader. |
+
+## Build and package
+
+Use the x64 Visual Studio developer tools, Clang and the Windows SDK. The CE and XAudio builds use MinHook from the external dependency directory specified in their build scripts. Run halo-ce/build_ce_atmos.cmd and halo-xaudio/build.cmd. The Halo 4 standalone build uses the Wwise SDK path in halo4-atmos/native/build_standalone.cmd. Copy the resulting winhttp.dll into halo4-atmos before packaging. See component notes for the Halo 2 builds.
+
+Run `python package_mcc.py MCC-Spatial-v3.12.zip` on Windows with .NET Framework 4.x. The installer embeds the same DLLs as the manual package. Run `python installer/test_setup.py PATH_TO_STOCK_MILES_DLL` to exercise the installer in disposable folders.
+
+## Older Halo 2 variants
 
 | Component | Contents |
 | --- | --- |
-| [Halo 4 Atmos v0.20](halo4-atmos/README.md) | Wwise routing and Windows Spatial Sound for up to 128 positional voices. |
-| [Stutter Fix 1.4.1](stutter/README.txt) | Frame pacing, GPU stall and shader precache fixes. Includes source, build script, settings and version.dll. |
-| [Spatial Proxy v3.11](spatial-v3/README.md) | Windows Spatial Audio, 7.1.4 output, positional voice mixing and center dialogue recovery. |
 | [Spatial Proxy v2](spatial-v2/README.txt) | Configurable Miles audio wrapper with C source, export definitions and resource generator. |
 | [Spatial Proxy v1](spatial-v1/README.txt) | Earlier wrapper with C source and export definitions. |
 | [Surround Mix 0.1](surround-mix/Halo2Surround-README.md) | Experimental surround reverb adjustment. Includes the installed proxy, settings, research and historical test results. The source and installer mentioned in the archived notes are missing. |

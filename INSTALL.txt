@@ -1,27 +1,50 @@
-MCC spatial audio package for Windows x64
-Halo 2 Anniversary v3.11 | H2A Stutter Fix 1.4.1 | Halo 4 Atmos v0.20
+MCC Spatial Audio v3.12 | Windows x64 | Steam
+Halo CE, Halo 2 Anniversary, Halo 3, Halo 3 ODST, Halo Reach and Halo 4
 
-INSTALL
+Use offline campaign with anti-cheat disabled. Exit MCC before making changes.
+Enable Dolby Atmos for home theater in Windows on a compatible output.
+This mod uses Windows Spatial Sound. It does not include a Dolby license.
+Game updates can affect compatibility. Restore the previous files before updating.
 
-1. Close MCC. Back up existing files matching the folders in this ZIP.
-2. For Halo 2, rename the original halo2\mss64.dll to mss64_orig.dll before copying. If upgrading, keep the original mss64_orig.dll. Never rename a proxy to the original filename. Restore stock files first if unsure.
-3. For Halo 4, use an existing 64-bit ReShade installation with add-on support. ReShade is not bundled.
-4. Copy the halo2 and MCC folders into the game root. Preserve custom INI files if upgrading. Read the included stutter fix notes before enabling it.
-5. Select Dolby Atmos for home theater in Windows on a supported output. Use offline campaign with anti-cheat disabled.
+GUIDED INSTALL
+1. Extract this ZIP to a folder outside the game. Keep the ZIP for recovery.
+2. Run MCC-Spatial-Setup-v3.12.exe. Choose the folder containing MCC and halo2,
+   usually SteamLibrary\steamapps\common\Halo The Master Chief Collection.
+3. Choose whether to include the Halo 2 stutter fix. Read H2AStutterFix-README.txt
+   before enabling it. Declining leaves an existing version.dll untouched.
+4. Review the file list. Cancel if you need another mod's winhttp.dll or
+   version.dll. Replacing those files disables the other mod.
+5. Confirm. The installer backs up affected files under MCC-Audio-Backups,
+   keeps existing INIs and saves the verified Halo 2 original as mss64_orig.dll.
+   It skips Halo 2 audio if the Halo 2 files are absent. Rerun after restoring
+   if you later install Halo 2. No ReShade or companion application is required.
 
-HOW IT WORKS
+The installer removes the old H4AudioProbe.addon64 and HaloCEAudio.addon64
+from the Win64 folder after backup to prevent duplicate processing.
+If the Miles DLL cannot be verified, installation stops before any game changes.
+Never rename a proxy DLL as the original.
 
-Halo 2 uses a Miles proxy. It tracks the position of mono sounds relative to the listener and combines them with the game's speaker mix, filtered overhead ambience and protected center dialogue. It reserves eight additional center recovery voices.
-Halo 4 reads separate Wwise sounds before the final mix, checks which banks are loaded, and directs elevated audio to Windows Spatial Sound.
+RESTORE
+Close the game and run the same installer again. Select the same game root.
+Confirm Restore to return to the files present before installation. Current
+modified files are also saved. Restoring an upgrade brings back the older mods.
+Keep MCC-Audio-Backups intact. Restoring after a game update can bring back
+outdated files. Verify game files in Steam if the game has changed.
 
-Each mod supports up to 128 positional voices. Windows determines the dynamic object budget. Other voices share fixed speaker channels. The game engines and content determine which sounds have positions.
+MANUAL ALTERNATIVE
+Use the Manual folder only if you are skipping the installer.
+1. Back up all corresponding files first, including custom settings. Move the
+   two older add-ons listed above outside the game if present.
+2. Copy winhttp.dll, HaloCEAtmos.dll and HaloXAudioAtmos.dll from
+   Manual\MCC\Binaries\Win64 into the game's MCC\Binaries\Win64 folder.
+   The loader also includes Halo 4. ReShade debug hotkeys are disabled.
+3. For Halo 2, rename the stock halo2\mss64.dll to mss64_orig.dll. For an
+   upgrade keep the existing verified original. Copy Manual\halo2 contents
+   into halo2, preserving your INI. Skip if Halo 2 is absent.
+4. Optionally copy version.dll and H2AStutterFix.ini into MCC\Binaries\Win64.
+5. To undo a manual install remove only files you added, restore backups and
+   restore the original Miles filename if you renamed it.
 
-Halo 4 controls in gameplay
-F6  Toggle overheads only
-F7  Toggle spatial processing
-F8  Switch elevation strength
-F9  Mark the log
-
-UNINSTALL
-
-Close MCC, remove the files you copied and restore backups. For a fresh Halo 2 installation, remove the proxy and rename mss64_orig.dll back to mss64.dll. Do not delete the original game library.
+Logs appear beside the relevant DLLs. See HaloCEAtmos.log, HaloXAudioAtmos.log,
+H4Atmos.log and halo2\mss64_tweaks.log. Availability of height cues depends on
+the sound, listener position, Windows object budget and speaker configuration.

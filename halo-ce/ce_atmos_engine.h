@@ -1,0 +1,400 @@
+#pragma once
+// Lightweight Windows Spatial Audio (ISpatialAudioClient / Dolby Atmos)
+// Dynamic 3D Object Renderer for Halo CE (additive overhead 3D objects;
+// Halo CE's native 7.1 WASAPI bed keeps playing untouched).
+#define COBJMACROS
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <initguid.h>
+#include <objbase.h>
+#include <mmreg.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <spatialaudioclient.h>
+#include <cmath>
+#include <cstring>
+
+namespace ce_atmos {
+
+static constexpr int MAX_DYN = 32;
+static constexpr int RING_FRAMES = 8192;
+static constexpr int RING_MASK = RING_FRAMES - 1;
+
+static const GUID kCLSID_MMDeviceEnumerator = {0xBCDE0395,0xE52F,0x467C,{0x8E,0x3D,0xC4,0x57,0x92,0x91,0x69,0x2E}};
+static const GUID kIID_IMMDeviceEnumerator  = {0xA95664D2,0x9614,0x4F35,{0xA7,0x46,0xDE,0x8D,0xB6,0x36,0x17,0xE6}};
+static const GUID kIID_ISpatialAudioClient  = {0xBBF8E066,0xAAAA,0x49BE,{0x9A,0x4D,0xFD,0x2A,0x85,0x8E,0xA2,0x7F}};
+static const GUID kIID_ISpatialAudioObjectRenderStream = {0xBAB5F473,0xB423,0x477B,{0x85,0xF5,0xB5,0xA3,0x32,0xA0,0x41,0x53}};
+
+struct ObjBuf {
+  float ring[RING_FRAMES];
+  volatile LONG wr;
+  volatile LONG rd;
+  volatile float sx, sy, sz;
+  volatile int pos_valid;
+  float cur_sx, cur_sy, cur_sz;
+  int cur_init;
+  int primed;
+  float last_s;
+  int need_fadein;
+};
+
+using LogFn = void (*)(const char *fmt, ...);
+
+class Renderer {
+public:
+  ObjBuf objs[MAX_DYN]{};
+  // 4-channel static overhead overflow bed (TFL, TFR, TBL, TBR) so elevated voices
+  // beyond the 20 dynamic objects NEVER cut out or get starved by distant ambience!
+  float top_acc[RING_FRAMES * 4]{};
+  volatile LONG top_rd = 0;
+  volatile LONG top_wr = 0;
+  CRITICAL_SECTION top_cs{};
+  bool top_cs_init = false;
+
+  volatile int active = 0;
+  volatile int stop_flag = 0;
+  volatile int max_dyn = 0;
+  volatile LONG stat_obj_under = 0;
+  volatile LONG stat_obj_active_peak = 0;
+  volatile LONG stat_pushes = 0;
+  volatile LONG stat_top_pushes = 0;
+  LogFn log = nullptr;
+  HANDLE thread = nullptr;
+  HANDLE init_ev = nullptr;
+
+  bool start(LogFn fn) {
+    if (active) return true;
+    if (thread) return active != 0;
+    if (!top_cs_init) { InitializeCriticalSection(&top_cs); top_cs_init = true; }
+    log = fn;
+    stop_flag = 0;
+    memset(objs, 0, sizeof(objs));
+    memset(top_acc, 0, sizeof(top_acc));
+    top_rd = 0;
+    top_wr = 0;
+    init_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    thread = CreateThread(nullptr, 0, thread_proc, this, 0, nullptr);
+    if (init_ev) {
+      WaitForSingleObject(init_ev, 3000);
+      CloseHandle(init_ev);
+      init_ev = nullptr;
+    }
+    return active != 0;
+  }
+
+  void stop() {
+    stop_flag = 1;
+    if (thread) {
+      WaitForSingleObject(thread, 1500);
+      CloseHandle(thread);
+      thread = nullptr;
+    }
+    active = 0;
+  }
+
+  void reset_obj(int slot) {
+    if (slot < 0 || slot >= MAX_DYN) return;
+    ObjBuf &o = objs[slot];
+    o.cur_init = 0;
+    o.pos_valid = 0;
+    o.primed = 0;
+    o.need_fadein = 1;
+    InterlockedExchange(&o.rd, o.wr);
+  }
+
+  void reset_all() {
+    for (int i = 0; i < MAX_DYN; ++i) reset_obj(i);
+    if (top_cs_init) {
+      EnterCriticalSection(&top_cs);
+      memset(top_acc, 0, sizeof(top_acc));
+      top_rd = 0; top_wr = 0;
+      LeaveCriticalSection(&top_cs);
+    }
+  }
+
+  bool is_primed(int slot) const {
+    if (slot < 0 || slot >= MAX_DYN) return false;
+    return objs[slot].primed != 0;
+  }
+
+  // Mix an overflow elevated voice smoothly into the 4 static overhead speakers (TFL, TFR, TBL, TBR)
+  void push_top_overflow(const float *in, unsigned frames, float sx, float sz) {
+    if (!active || !in || frames == 0 || !top_cs_init) return;
+    float hlen = sqrtf(sx * sx + sz * sz);
+    float nx = (hlen > 1e-4f) ? (sx / hlen) : 0.0f;
+    float nz = (hlen > 1e-4f) ? (sz / hlen) : -1.0f;
+    // Right (+X) / Left (-X), Front (-Z) / Back (+Z) equal-power quad pan across TFL/TFR/TBL/TBR
+    float r = 0.5f + 0.5f * nx; if (r < 0.0f) r = 0.0f; if (r > 1.0f) r = 1.0f;
+    float f = 0.5f - 0.5f * nz; if (f < 0.0f) f = 0.0f; if (f > 1.0f) f = 1.0f;
+    float g0 = sqrtf((1.0f - r) * f);         // TopFrontLeft
+    float g1 = sqrtf(r * f);                  // TopFrontRight
+    float g2 = sqrtf((1.0f - r) * (1.0f - f));// TopBackLeft
+    float g3 = sqrtf(r * (1.0f - f));         // TopBackRight
+
+    EnterCriticalSection(&top_cs);
+    LONG base_wr = top_rd + 960; // align ~20ms ahead of reader so all overflow voices sum in sync!
+    if (top_wr < base_wr) top_wr = base_wr;
+    LONG w = base_wr;
+    for (unsigned i = 0; i < frames; ++i) {
+      unsigned idx = (unsigned)((w + (LONG)i) & RING_MASK) * 4;
+      float s = in[i] * 0.70f;
+      top_acc[idx + 0] += s * g0;
+      top_acc[idx + 1] += s * g1;
+      top_acc[idx + 2] += s * g2;
+      top_acc[idx + 3] += s * g3;
+    }
+    if (w + (LONG)frames > top_wr) top_wr = w + (LONG)frames;
+    LeaveCriticalSection(&top_cs);
+    InterlockedIncrement(&stat_top_pushes);
+  }
+
+  void push_obj(int slot, const float *in, unsigned frames, float sx, float sy, float sz) {
+    if (!active || slot < 0 || slot >= max_dyn || !in || frames == 0) return;
+    ObjBuf &o = objs[slot];
+    o.sx = sx; o.sy = sy; o.sz = sz;
+    o.pos_valid = 1;
+    LONG wr = o.wr;
+    for (unsigned f = 0; f < frames; ++f) {
+      o.ring[wr & RING_MASK] = in[f];
+      wr++;
+    }
+    InterlockedExchange(&o.wr, wr);
+    InterlockedIncrement(&stat_pushes);
+  }
+
+private:
+  static DWORD WINAPI thread_proc(LPVOID arg) {
+    return static_cast<Renderer *>(arg)->run();
+  }
+
+  DWORD run() {
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
+      if (log) log("[Atmos] CoInitializeEx failed 0x%08lx", (unsigned long)hr);
+      if (init_ev) SetEvent(init_ev);
+      return 0;
+    }
+
+    IMMDeviceEnumerator *enm = nullptr;
+    IMMDevice *dev = nullptr;
+    ISpatialAudioClient *sac = nullptr;
+    ISpatialAudioObjectRenderStream *stream = nullptr;
+    ISpatialAudioObject *top_bed[4]{};
+    AudioObjectType top_types[4]{
+      AudioObjectType_TopFrontLeft, AudioObjectType_TopFrontRight,
+      AudioObjectType_TopBackLeft, AudioObjectType_TopBackRight
+    };
+    int top_count = 4;
+    ISpatialAudioObject *dyn_obj[MAX_DYN]{};
+    int dyn_idle[MAX_DYN]{};
+    HANDLE ev = nullptr;
+    UINT32 md = 0;
+    AudioObjectType native_mask = AudioObjectType_None;
+    AudioObjectType static_mask = AudioObjectType_None;
+    WAVEFORMATEX wfx{};
+    SpatialAudioObjectRenderStreamActivationParams params{};
+    PROPVARIANT pv{};
+
+    bool logged_avail = false;
+    hr = CoCreateInstance(kCLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL, kIID_IMMDeviceEnumerator, (void **)&enm);
+    if (FAILED(hr) || !enm) goto fail;
+    hr = enm->GetDefaultAudioEndpoint(eRender, eConsole, &dev);
+    if (FAILED(hr) || !dev) goto fail;
+    hr = dev->Activate(kIID_ISpatialAudioClient, CLSCTX_INPROC_SERVER, nullptr, (void **)&sac);
+    if (FAILED(hr) || !sac) goto fail;
+    hr = sac->GetMaxDynamicObjectCount(&md);
+    if (FAILED(hr) || md == 0) {
+      if (log) log("[Atmos] Spatial Sound not active on default device (maxDyn=%u hr=0x%08lx)", (unsigned)md, (unsigned long)hr);
+      goto fail;
+    }
+    if (md > MAX_DYN) md = MAX_DYN;
+
+    // Activate all 4 static overhead channels (TFL/TFR/TBL/TBR):
+    // 1) Keeps Windows Dolby Atmos MAT locked ON 100% of the time (zero soundbar popups)
+    // 2) Renders overflow elevated voices smoothly with zero slot-stealing cutoffs!
+    sac->GetNativeStaticObjectTypeMask(&native_mask);
+    if ((native_mask & 0x1e00) == 0x1e00) {
+      static_mask = static_cast<AudioObjectType>(0x1e00);
+      top_count = 4;
+    } else {
+      top_types[0] = AudioObjectType_FrontLeft;
+      top_types[1] = AudioObjectType_FrontRight;
+      static_mask = AudioObjectType_FrontLeft | AudioObjectType_FrontRight;
+      top_count = 2;
+    }
+
+    wfx.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+    wfx.nChannels = 1;
+    wfx.nSamplesPerSec = 48000;
+    wfx.wBitsPerSample = 32;
+    wfx.nBlockAlign = 4;
+    wfx.nAvgBytesPerSec = 48000 * 4;
+    hr = sac->IsAudioObjectFormatSupported(&wfx);
+    if (FAILED(hr)) {
+      if (log) log("[Atmos] 48kHz float mono not supported (hr=0x%08lx)", (unsigned long)hr);
+      goto fail;
+    }
+
+    ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!ev) goto fail;
+
+    params.ObjectFormat = &wfx;
+    params.StaticObjectTypeMask = static_mask;
+    params.MinDynamicObjectCount = 0;
+    params.MaxDynamicObjectCount = md;
+    params.Category = AudioCategory_GameEffects;
+    params.EventHandle = ev;
+    PropVariantInit(&pv);
+    pv.vt = VT_BLOB;
+    pv.blob.cbSize = sizeof(params);
+    pv.blob.pBlobData = (BYTE *)&params;
+
+    hr = sac->ActivateSpatialAudioStream(&pv, kIID_ISpatialAudioObjectRenderStream, (void **)&stream);
+    if (FAILED(hr) || !stream) {
+      if (log) log("[Atmos] ActivateSpatialAudioStream failed 0x%08lx", (unsigned long)hr);
+      goto fail;
+    }
+    hr = stream->Start();
+    if (FAILED(hr)) goto fail;
+
+    max_dyn = (int)md;
+    active = 1;
+    if (log) log("[ok] [Atmos] Spatial Audio Active! staticMask=0x%x maxDynObjects=%u rate=48000 Hz", (unsigned)static_mask, (unsigned)md);
+    if (init_ev) SetEvent(init_ev);
+
+    while (!stop_flag) {
+      if (WaitForSingleObject(ev, 50) != WAIT_OBJECT_0) continue;
+      UINT32 avail_dyn = 0, frames = 0;
+      if (FAILED(stream->BeginUpdatingAudioObjects(&avail_dyn, &frames))) continue;
+      if (!logged_avail) {
+        logged_avail = true;
+        if (log) log("[Atmos] first tick: avail_dyn=%u frames=%u", (unsigned)avail_dyn, (unsigned)frames);
+      }
+
+      // Drain 4-channel static overhead overflow bed (also keeps Atmos MAT locked ON 100% of the time)
+      float *top_out[4]{};
+      for (int k = 0; k < top_count; ++k) {
+        if (!top_bed[k]) stream->ActivateSpatialAudioObject(top_types[k], &top_bed[k]);
+        if (top_bed[k]) {
+          BYTE *kbuf = nullptr; UINT32 klen = 0;
+          if (SUCCEEDED(top_bed[k]->GetBuffer(&kbuf, &klen)) && kbuf && klen >= frames * 4) {
+            top_out[k] = reinterpret_cast<float *>(kbuf);
+          }
+        }
+      }
+      EnterCriticalSection(&top_cs);
+      LONG trd = top_rd;
+      for (UINT32 f = 0; f < frames; ++f) {
+        unsigned idx = (unsigned)((trd + (LONG)f) & RING_MASK) * 4;
+        for (int k = 0; k < top_count; ++k) {
+          float v = top_acc[idx + k];
+          top_acc[idx + k] = 0.0f;
+          if (v > 0.70f || v < -0.70f) v = 0.70f * tanhf(v / 0.70f);
+          if (top_out[k]) top_out[k][f] = v;
+        }
+      }
+      top_rd = trd + (LONG)frames;
+      LeaveCriticalSection(&top_cs);
+
+      LONG live_count = 0;
+      for (int i = 0; i < (int)md; ++i) {
+        ObjBuf &o = objs[i];
+        LONG rd = o.rd;
+        LONG wr = o.wr;
+        LONG avail = wr - rd;
+        if (!o.primed) {
+          if (avail >= 960) { o.primed = 1; o.need_fadein = 1; }
+          else avail = 0;
+        }
+        if (avail > (RING_FRAMES / 2)) {
+          rd = wr - 1920;
+          avail = wr - rd;
+          o.need_fadein = 1;
+        }
+        if (dyn_obj[i] && o.primed && avail > 0 && avail < (LONG)frames)
+          InterlockedIncrement(&stat_obj_under);
+
+        if (avail > 0) {
+          dyn_idle[i] = 0;
+          if (!dyn_obj[i] && avail_dyn > 0) {
+            if (SUCCEEDED(stream->ActivateSpatialAudioObject(AudioObjectType_Dynamic, &dyn_obj[i])))
+              avail_dyn--;
+          }
+        } else if (dyn_obj[i]) {
+          dyn_idle[i]++;
+        }
+
+        if (dyn_obj[i]) {
+          live_count++;
+          BYTE *buf = nullptr;
+          UINT32 blen = 0;
+          UINT32 copy = (avail > 0) ? ((UINT32)avail < frames ? (UINT32)avail : frames) : 0;
+
+          if (o.pos_valid) {
+            float tx = o.sx, ty = o.sy, tz = o.sz;
+            if (!o.cur_init) { o.cur_sx = tx; o.cur_sy = ty; o.cur_sz = tz; o.cur_init = 1; }
+            else {
+              o.cur_sx += (tx - o.cur_sx) * 0.12f;
+              o.cur_sy += (ty - o.cur_sy) * 0.12f;
+              o.cur_sz += (tz - o.cur_sz) * 0.12f;
+            }
+            dyn_obj[i]->SetPosition(o.cur_sx, o.cur_sy, o.cur_sz);
+          } else {
+            dyn_obj[i]->SetPosition(0.0f, 1.0f, -1.0f);
+          }
+          dyn_obj[i]->SetVolume(1.0f);
+
+          if (SUCCEEDED(dyn_obj[i]->GetBuffer(&buf, &blen)) && buf) {
+            float *dst = reinterpret_cast<float *>(buf);
+            for (UINT32 f = 0; f < copy; ++f)
+              dst[f] = o.ring[(rd + (LONG)f) & RING_MASK];
+            if (copy > 0 && o.need_fadein) {
+              UINT32 fi = copy < 128 ? copy : 128;
+              for (UINT32 f = 0; f < fi; ++f) dst[f] *= (float)f / (float)fi;
+              o.need_fadein = 0;
+            }
+            if (copy > 0) o.last_s = dst[copy - 1];
+            if (copy < frames) {
+              float lv = o.last_s;
+              for (UINT32 f = copy; f < frames; ++f) { lv *= 0.85f; dst[f] = lv; }
+              o.last_s = lv;
+              o.need_fadein = 1;
+            }
+          }
+          if (copy > 0) InterlockedExchange(&o.rd, rd + (LONG)copy);
+          if (dyn_idle[i] > 35) {
+            dyn_obj[i]->SetEndOfStream(0);
+            dyn_obj[i]->Release();
+            dyn_obj[i] = nullptr;
+            dyn_idle[i] = 0;
+            o.primed = 0;
+            o.cur_init = 0;
+          }
+        }
+      }
+      if (live_count > stat_obj_active_peak) stat_obj_active_peak = live_count;
+      stream->EndUpdatingAudioObjects();
+    }
+
+    for (int k = 0; k < 4; ++k) {
+      if (top_bed[k]) { top_bed[k]->Release(); top_bed[k] = nullptr; }
+    }
+    for (int i = 0; i < MAX_DYN; ++i) {
+      if (dyn_obj[i]) { dyn_obj[i]->Release(); dyn_obj[i] = nullptr; }
+    }
+    stream->Stop();
+
+  fail:
+    active = 0;
+    if (init_ev) SetEvent(init_ev);
+    if (stream) stream->Release();
+    if (ev) CloseHandle(ev);
+    if (sac) sac->Release();
+    if (dev) dev->Release();
+    if (enm) enm->Release();
+    CoUninitialize();
+    return 0;
+  }
+};
+
+} // namespace ce_atmos

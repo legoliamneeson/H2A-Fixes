@@ -2,9 +2,9 @@
 #include "../shared/stream.h"
 #include "redirect.h"
 namespace h4mix {
-// Preserve v0.14 elevation for game-positioned sources.
+// Keep the voice send unchanged while reducing the angle boost.
 inline float renderElevation(float radians, bool strong) {
-  return std::clamp((strong ? 3.5f : 1.75f) * radians, 0.f, 1.55f);
+  return std::clamp((strong ? 1.95f : 1.65f) * radians, 0.f, 1.55f);
 }
 inline float audio[maxVoices][2048];
 struct Reader {
@@ -62,7 +62,7 @@ struct Reader {
         if (t.id != id)
           t = {id, target, false};
         else {
-          float blend = 1 - std::exp(-float(frames) / 2600.f);
+          float blend = 1 - std::exp(-float(frames) / 3800.f);
           t.position.x += (target.x - t.position.x) * blend;
           t.position.y += (target.y - t.position.y) * blend;
           t.position.z += (target.z - t.position.z) * blend;

@@ -11,10 +11,10 @@ static mcc::Mixer mixer;
 static float data[1024];
 int main() {
   constexpr float rad = 3.14159265f / 180;
-  assert(renderElevation(26 * rad, true) == 1.55f);
-  assert(std::abs(renderElevation(20 * rad, true) - 70 * rad) < .00001f);
-  assert(std::abs(renderElevation(20 * rad, false) - 35 * rad) < .00001f);
-  puts("PASS v0.14 elevation profiles");
+  assert(renderElevation(50 * rad, true) == 1.55f);
+  assert(std::abs(renderElevation(20 * rad, true) - 39 * rad) < .00001f);
+  assert(std::abs(renderElevation(20 * rad, false) - 33 * rad) < .00001f);
+  puts("PASS v0.21 elevation profiles");
   for (int i = 0; i < 12; i++)
     output.bed[i] = bed[i];
   for (int i = 0; i < 20; i++)

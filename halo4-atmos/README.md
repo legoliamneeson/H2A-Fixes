@@ -1,14 +1,18 @@
-# Halo 4 Atmos v0.20
+# Halo 4 Atmos v0.21
 
-The ReShade add-on registers a Wwise effect for positional sounds in loaded Halo 4 banks. It reads individual voice samples and their listener-relative positions before final mixing. A smoothed share of eligible elevated audio goes to Windows Spatial Sound. Fixed ear-level authored paths stay in the game mix. Up to 128 voices share the dynamic objects offered by Windows and a 7.1.4 speaker bed. Counts in H4Atmos.log measure software submissions, not physical speaker output.
+The standalone release and legacy ReShade build register a Wwise effect for positional sounds in loaded Halo 4 banks. It reads individual voice samples and their listener-relative positions before final mixing. A smoothed share of eligible elevated audio goes to Windows Spatial Sound. Fixed ear-level authored paths stay in the game mix. Up to 128 voices share the dynamic objects offered by Windows and a 7.1.4 speaker bed. Counts in H4Atmos.log measure software submissions, not physical speaker output.
 
-## Install
+## Standalone installation
+
+Follow [the combined installation guide](../INSTALL.txt). The standalone build disables debug hotkeys and loads the CE and XAudio modules. Do not combine it with the ReShade add-on.
+
+## Legacy ReShade installation (excluded from the release ZIP)
 
 For MCC on Windows x64 with an existing add-on capable ReShade installation. Close MCC, back up existing files, and copy H4AudioProbe.addon64 to MCC/Binaries/Win64. Enable spatial sound on the output device. Use offline campaign with anti-cheat disabled. Remove the add-on to uninstall.
 
 - F6 toggles an overhead-only listening test.
 - F7 toggles spatial processing and clears solo mode.
-- F8 switches elevation strength.
+- F8 switches between the default 1.95x elevation angle and the gentler 1.65x angle.
 - F9 marks H4Atmos.log next to the add-on.
 
 ## Build

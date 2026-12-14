@@ -616,12 +616,15 @@ void Hook_AIL_shutdown(void)
     logf_raw("AIL_shutdown()");
     o_AIL_shutdown();
     atmos_tap_reset();
+    atmos_stop();
+    logf_raw("[SpatialAtmos] Released Spatial Audio stream on AIL_shutdown()");
     {
         int i;
         for (i = 0; i < ATMOS_MAX_BEDS; i++) {
             g_bed_driver[i] = NULL;
             g_stream_dsbs[i] = NULL;
             g_dsb_vols[i] = 1.0f;
+            g_center_seen[i] = 0;
         }
     }
 }
@@ -931,7 +934,7 @@ static LONG g_chanlv_total;
 static LONG g_proc_logs;
 static LONG g_lispos_logs;
 static LONG g_lisori_logs;
-static LONG g_center_blocks;
+static LONG g_center_blocks, g_center_early, g_center_refresh, g_center_native;
 static LONG g_obj_bind_logs, g_flat_logs, g_kept_starts, g_slot_misses;
 static LONG g_tap_proc_logs;
 
@@ -1027,7 +1030,7 @@ typedef struct {
     volatile float sx, sy, sz;
     volatile float vol;
     volatile DWORD last_ms;
-    volatile DWORD start_ms;
+    volatile DWORD start_ms, binding_ms;
     volatile int   protect_center;
     int            tap_attached;
 } H2AtmosSlot;
@@ -1064,6 +1067,9 @@ static void atmos_tap_reset(void)
              g_calc3d_total, g_chanlv_total, g_obj_bind_logs, g_flat_logs, g_tap_proc_logs);
     logf_raw("[SpatialAtmos] prepositioned_starts=%ld unallocated_updates=%ld", g_kept_starts, g_slot_misses);
     logf_raw("[SpatialAtmos] center_backup_blocks=%ld", g_center_blocks);
+    logf_raw("[SpatialAtmos] center_early_updates=%ld refreshed_starts=%ld native_blocks=%ld",
+             g_center_early, g_center_refresh, g_center_native);
+    g_center_early = g_center_refresh = g_center_native = 0;
     g_center_blocks = 0;
     g_kept_starts = g_slot_misses = 0;
     g_3d_hist_wr = 0;
@@ -1176,16 +1182,19 @@ static void AtmosTap_sample_process(void *state_ptr, const short *src, short *ds
             if (g_bed_driver[i] == entry->dig) mapped = 1;
             else if (g_bed_driver[i]) continue;
             DWORD seen = (DWORD)g_center_seen[i];
-            if (seen && now - seen < 120) native = 1;
+            /* Allow one 2048-frame write plus scheduling margin. A stale
+               center peak must not suppress the backup for another 120 ms. */
+            if (seen && now - seen < 55) native = 1;
         }
         st->bed_cut = 0;
+        if (native) InterlockedIncrement(&g_center_native);
         if (!mapped || native || tgt <= 0) {
             st->cur_gain = 0;
             return;
         }
         InterlockedIncrement(&g_center_blocks);
     }
-    float cut = !g_h2_slots[slot].protect_center && lift > 0 && tgt > 0 && atmos_overhead_live(slot) ? 0.30f + 0.25f * lift : 0.0f;
+    float cut = !g_h2_slots[slot].protect_center && lift > 0 && tgt > 0 && atmos_overhead_live(slot) ? 0.35f + 0.35f * lift : 0.0f;
     if (cut == 0) st->bed_cut = 0;
     float cg = st->cur_gain;
     float tmp[512];
@@ -1329,9 +1338,9 @@ S32 Hook_AIL_calculate_3D_channel_levels(
             float len = sqrtf(px*px + py*py + pz*pz);
             if (len > 1e-5f) { px /= len; py /= len; pz /= len; }
             float hlen = sqrtf(px*px + pz*pz);
-            if (py > 0.08f) {
-                float t = clampf((py - 0.08f) / 0.52f, 0.0f, 1.0f);
-                float dome_y = powf(t, 0.55f) * 0.9961947f; /* sin(85 degrees) */
+            if (py > 0.05f) {
+                float t = clampf((py - 0.05f) / 0.60f, 0.0f, 1.0f);
+                float dome_y = powf(t, 0.72f) * 0.985f; /* smooth ceiling glide */
                 float dome_h = sqrtf(1.0f - dome_y * dome_y);
                 if (hlen > 1e-5f) {
                     px = (px / hlen) * dome_h;
@@ -1396,7 +1405,7 @@ void Hook_AIL_set_sample_channel_levels(HSAMPLE s, const S32 *src, const S32 *ds
     LONG tot = InterlockedIncrement(&g_chanlv_total);
     if (s && (!lv || n != 8)) h2_release_sample(s);
 
-    if (cfg.spatial_atmos && atmos_is_active() && g_tap_prov && s && lv && n == 8 && tot > 260) {
+    if (cfg.spatial_atmos && atmos_is_active() && g_tap_prov && s && lv && n == 8) {
         const H2VolEntry *entry = h2_find_sample(s);
         float norm2 = 0.0f;
         int k;
@@ -1406,17 +1415,25 @@ void Hook_AIL_set_sample_channel_levels(HSAMPLE s, const S32 *src, const S32 *ds
         float lv_norm = sqrtf(norm2);
         float sv = entry && entry->dig ? entry->vol : 0.0f;
         /* Allow quieter Classic 3D sounds down to 0.008 (overhead) / 0.015 (ear-level) */
+        /* The first dialogue can be positioned during Miles warmup.
+           Keep the old warmup guard for positional matches only. */
+        if (!center && tot <= 260) {
+            o_AIL_set_sample_channel_levels(s, src, dst, lv, n);
+            return;
+        }
         if (lv_norm > 0.006f && sv >= 0.008f) {
             float inv = 1.0f / lv_norm;
             float nlv[8];
             for (k = 0; k < 8; k++) nlv[k] = lv[k] * inv;
 
-            /* Tight same-frame match (<= 20ms, dot > 0.995) so 2D/center gunfire NEVER false-matches! */
+            /* Tight same-frame match (<= 20ms, dot > 0.985) so 2D/center gunfire NEVER false-matches!
+               Always search 3D history first even if Center (lv[2]) is dominant, so elevated 3D
+               sounds straight ahead of the player (balconies/Banshees) aren't forced to ear level! */
             DWORD now = GetTickCount();
             LONG wr = g_3d_hist_wr;
             int best_h = -1;
-            float best_dot = 0.995f;
-            for (k = 1; !center && k <= H2_HIST_N; k++) {
+            float best_dot = 0.985f;
+            for (k = 1; k <= H2_HIST_N; k++) {
                 int idx = (int)((wr - k) & (H2_HIST_N - 1));
                 Calc3dHist *h = &g_3d_hist[idx];
                 if (!h->valid || h->driver != entry->dig) continue;
@@ -1431,6 +1448,8 @@ void Hook_AIL_set_sample_channel_levels(HSAMPLE s, const S32 *src, const S32 *ds
                 }
             }
 
+            int use_center = (best_h < 0 && center);
+
             /* Check if s ALREADY owns an active slot (stationary sounds skip AIL_calculate_3D_channel_levels!) */
             int existing_slot = -1;
             int maxd = atmos_max_dyn();
@@ -1440,13 +1459,13 @@ void Hook_AIL_set_sample_channel_levels(HSAMPLE s, const S32 *src, const S32 *ds
 
             /* Follow a matched mono voice across the horizontal plane without
                releasing its object or resetting the audio queue. */
-            if (existing_slot >= 0 && (existing_slot >= ATMOS_POSITIONAL_VOICES) != center) {
+            if (existing_slot >= 0 && (existing_slot >= ATMOS_POSITIONAL_VOICES) != use_center) {
                 h2_release_sample(s);
                 existing_slot = -1;
             }
-            if (best_h >= 0 || center) {
+            if (best_h >= 0 || use_center) {
                 Calc3dHist front = {.sz = -1.0f};
-                Calc3dHist *h = center ? &front : &g_3d_hist[best_h];
+                Calc3dHist *h = use_center ? &front : &g_3d_hist[best_h];
                 int slot = existing_slot, free_slot = -1, quiet_slot = -1;
                 float eff_sv = (h->sy > 0.30f) ? (sv * 1.4f) : sv;
                 float quiet_vol = eff_sv * 0.5f;
@@ -1456,8 +1475,8 @@ void Hook_AIL_set_sample_channel_levels(HSAMPLE s, const S32 *src, const S32 *ds
                     /* Reserve the final third for new height cues. Existing voices
                        can move through either region without changing slots. */
                     int limit = elevated ? maxd : maxd - maxd / 3;
-                    int end = center ? ATMOS_MAX_VOICES : ATMOS_POSITIONAL_VOICES;
-                    for (k = center ? ATMOS_POSITIONAL_VOICES : 0; k < end; k++) {
+                    int end = use_center ? ATMOS_MAX_VOICES : ATMOS_POSITIONAL_VOICES;
+                    for (k = use_center ? ATMOS_POSITIONAL_VOICES : 0; k < end; k++) {
                         if (k >= limit && k < maxd) continue;
                         if (atmos_obj_pending(k) && now - g_h2_slots[k].last_ms < 250) continue;
                         if (!g_h2_slots[k].active || (now - g_h2_slots[k].last_ms > 100)) {
@@ -1499,7 +1518,9 @@ void Hook_AIL_set_sample_channel_levels(HSAMPLE s, const S32 *src, const S32 *ds
                         }
                         g_h2_slots[slot].tap_attached = 1;
                     }
-                    g_h2_slots[slot].protect_center = protect;
+                    if (use_center && tot <= 260) InterlockedIncrement(&g_center_early);
+                    g_h2_slots[slot].binding_ms = now;
+                    g_h2_slots[slot].protect_center = use_center ? 1 : (elevated ? 0 : protect);
                     g_h2_slots[slot].sx = h->sx;
                     g_h2_slots[slot].sy = h->sy;
                     g_h2_slots[slot].sz = h->sz;
@@ -1507,7 +1528,7 @@ void Hook_AIL_set_sample_channel_levels(HSAMPLE s, const S32 *src, const S32 *ds
                     g_h2_slots[slot].last_ms = now;
                     g_h2_slots[slot].active = 1;
 
-                    if (!center && InterlockedIncrement(elevated ? &g_obj_bind_logs : &g_flat_logs) <= 15) {
+                    if (!use_center && InterlockedIncrement(elevated ? &g_obj_bind_logs : &g_flat_logs) <= 15) {
                         logf_raw("[ATMOS_OBJ] slot=%d s=%p sv=%.3f dist=%.2f dot=%.4f pos=(%.2f,%.2f,%.2f)",
                                  slot, s, sv, h->dist, best_dot, h->sx, h->sy, h->sz);
                     }
@@ -1545,6 +1566,8 @@ void Hook_AIL_start_sample(HSAMPLE s)
     for (int i = 0; i < ATMOS_MAX_VOICES; i++) {
         if (g_h2_slots[i].active && g_h2_slots[i].sample == s) {
             if (now - g_h2_slots[i].start_ms <= 30) InterlockedIncrement(&g_kept_starts);
+            else if (i >= ATMOS_POSITIONAL_VOICES && now - g_h2_slots[i].binding_ms <= 120)
+                InterlockedIncrement(&g_center_refresh);
             else h2_release_sample(s);
             break;
         }
@@ -1586,7 +1609,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         _snprintf(g_log, MAX_PATH, "%smss64_tweaks.log", g_dir);
         load_config();
         AddVectoredExceptionHandler(1, crash_handler);
-        logf_raw("mss64 spatial proxy v3.11 loaded from %s (tweaks %s)", g_dir, cfg.enabled ? "ENABLED" : "disabled");
+        logf_raw("mss64 spatial proxy v3.12 loaded from %s (tweaks %s)", g_dir, cfg.enabled ? "ENABLED" : "disabled");
         {
             char exe[MAX_PATH] = "?";
             GetModuleFileNameA(NULL, exe, MAX_PATH);

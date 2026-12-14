@@ -4,3 +4,7 @@ mss64_original.dll
 
 /spatial-v3/mss64.lib
 mss64_orig.dll
+*.obj
+*.lib
+*.exp
+__pycache__/

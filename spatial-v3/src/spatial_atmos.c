@@ -567,10 +567,10 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                         o->cur_sx = tx; o->cur_sy = ty; o->cur_sz = tz;
                         o->cur_init = 1;
                     } else {
-                        /* Smooth exponential slew (~30ms) so panning glides across speakers */
-                        o->cur_sx += (tx - o->cur_sx) * 0.25f;
-                        o->cur_sy += (ty - o->cur_sy) * 0.25f;
-                        o->cur_sz += (tz - o->cur_sz) * 0.25f;
+                        /* Smooth exponential slew (~80ms) so panning glides cleanly across speakers */
+                        o->cur_sx += (tx - o->cur_sx) * 0.12f;
+                        o->cur_sy += (ty - o->cur_sy) * 0.12f;
+                        o->cur_sz += (tz - o->cur_sz) * 0.12f;
                     }
                     positioned = SUCCEEDED(ISpatialAudioObject_SetPosition(dyn_obj[i], o->cur_sx, o->cur_sy, o->cur_sz))
                                  && o->cur_sy > 0.12f;
