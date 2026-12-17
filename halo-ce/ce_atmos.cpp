@@ -390,14 +390,20 @@ static int hk_set3d(void *ch, const Vec *pos, const Vec *vel) {
   float wt = clampf((py - 0.04f) / 0.48f, 0.0f, 1.0f);
   float wet_mix = wt * wt * (3.0f - 2.0f * wt);
 
-  // Smooth ceiling-dome lift (gradual slope so moving sounds glide cleanly across speakers)
-  float t = clampf((py - 0.05f) / 0.60f, 0.0f, 1.0f);
-  float dome_y = powf(t, 0.72f) * 0.95f;
-  float dome_h = sqrtf(1.0f - dome_y * dome_y);
-  float hlen = sqrtf(px*px + pz*pz);
-  if (hlen > 1e-5f) { px = (px / hlen) * dome_h; pz = (pz / hlen) * dome_h; }
-  else { px = 0.0f; pz = 0.0f; }
-  float rad = 1.0f + 0.8f * clampf(dist / 25.0f, 0.0f, 1.0f);
+  // Home Theater uses ceiling-dome lift for up-firing drivers;
+  // Dolby Atmos for Headphones uses natural spherical elevation for accurate pinna HRTF.
+  float dome_y = py;
+  if (!g_renderer.is_headphones) {
+    float t = clampf((py - 0.05f) / 0.60f, 0.0f, 1.0f);
+    dome_y = powf(t, 0.72f) * 0.95f;
+    float dome_h = sqrtf(1.0f - dome_y * dome_y);
+    float hlen = sqrtf(px*px + pz*pz);
+    if (hlen > 1e-5f) { px = (px / hlen) * dome_h; pz = (pz / hlen) * dome_h; }
+    else { px = 0.0f; pz = 0.0f; }
+  }
+  float rad = g_renderer.is_headphones
+    ? (0.45f + 1.0f * clampf(dist / 25.0f, 0.0f, 1.0f))
+    : (1.0f + 0.8f * clampf(dist / 25.0f, 0.0f, 1.0f));
   float sx = px * rad, sy = dome_y * rad, sz = pz * rad;
 
   float aud = 0.25f;

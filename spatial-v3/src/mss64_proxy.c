@@ -123,6 +123,13 @@ static void load_config(void)
     GetPrivateProfileStringA("Output", "SpeakerLayout", "game", buf, sizeof(buf), g_ini);
     cfg.speaker_layout          = parse_layout(buf);
     cfg.output_rate             = ini_int  ("Output", "OutputRate", 0);
+    GetPrivateProfileStringA("Output", "OutputMode", "Auto", buf, sizeof(buf), g_ini);
+    if (!_stricmp(buf, "Headphones") || !_stricmp(buf, "Headphone") || !strcmp(buf, "2"))
+        atmos_set_output_mode(ATMOS_MODE_HEADPHONES);
+    else if (!_stricmp(buf, "HomeTheater") || !_stricmp(buf, "Speakers") || !strcmp(buf, "1"))
+        atmos_set_output_mode(ATMOS_MODE_HOME_THEATER);
+    else
+        atmos_set_output_mode(ATMOS_MODE_AUTO);
     cfg.spatial_atmos           = ini_int  ("Output", "SpatialAtmos", 1);
     cfg.height_gain             = ini_float("Output", "HeightGain", 0.85f);
     if (cfg.spatial_atmos && cfg.output_rate == 0) cfg.output_rate = 48000; /* Dolby Atmos requires 48 kHz */
@@ -1337,22 +1344,26 @@ S32 Hook_AIL_calculate_3D_channel_levels(
                  never pull the overhead image back down! */
             float len = sqrtf(px*px + py*py + pz*pz);
             if (len > 1e-5f) { px /= len; py /= len; pz /= len; }
-            float hlen = sqrtf(px*px + pz*pz);
-            if (py > 0.05f) {
-                float t = clampf((py - 0.05f) / 0.60f, 0.0f, 1.0f);
-                float dome_y = powf(t, 0.72f) * 0.985f; /* smooth ceiling glide */
-                float dome_h = sqrtf(1.0f - dome_y * dome_y);
-                if (hlen > 1e-5f) {
-                    px = (px / hlen) * dome_h;
-                    pz = (pz / hlen) * dome_h;
+            if (!atmos_is_headphones()) {
+                /* Home Theater Atmos Ceiling-Dome Projection:
+                   lifts elevated sounds cleanly into up-firing/overhead speakers and
+                   keeps eye-level & below-ear sounds on the horizontal plane. */
+                float hlen = sqrtf(px*px + pz*pz);
+                if (py > 0.05f) {
+                    float t = clampf((py - 0.05f) / 0.60f, 0.0f, 1.0f);
+                    float dome_y = powf(t, 0.72f) * 0.985f; /* smooth ceiling glide */
+                    float dome_h = sqrtf(1.0f - dome_y * dome_y);
+                    if (hlen > 1e-5f) {
+                        px = (px / hlen) * dome_h;
+                        pz = (pz / hlen) * dome_h;
+                    } else {
+                        px = 0.0f; pz = 0.0f;
+                    }
+                    py = dome_y;
                 } else {
-                    px = 0.0f; pz = 0.0f;
+                    if (hlen > 1e-5f) { px /= hlen; pz /= hlen; }
+                    py = 0.0f;
                 }
-                py = dome_y;
-            } else {
-                /* Keep eye-level & below-ear sounds cleanly on horizontal plane (no negative Y soundbar warp) */
-                if (hlen > 1e-5f) { px /= hlen; pz /= hlen; }
-                py = 0.0f;
             }
 
             /* Smoothstep near-player front-snap (inside 0.75 units: Chief's own gunshots stay dry in front!) */
@@ -1366,8 +1377,10 @@ S32 Hook_AIL_calculate_3D_channel_levels(
                 if (len > 1e-5f) { px /= len; py /= len; pz /= len; }
             }
 
-            /* Tight 1.0..1.8m Atmos dome sphere for maximum directional & height speaker separation */
-            float rad = 1.0f + 0.8f * clampf(dist / 25.0f, 0.0f, 1.0f);
+            /* Atmos dome sphere: tighter natural radius on headphones (0.45..1.45m), 1.0..1.8m on home theater */
+            float rad = atmos_is_headphones()
+                ? (0.45f + 1.0f * clampf(dist / 25.0f, 0.0f, 1.0f))
+                : (1.0f + 0.8f * clampf(dist / 25.0f, 0.0f, 1.0f));
             float sx = px * rad, sy = py * rad, sz = pz * rad;
 
             float norm2 = 0.0f;

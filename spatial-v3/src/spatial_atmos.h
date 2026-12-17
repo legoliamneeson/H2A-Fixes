@@ -8,11 +8,17 @@
 
 typedef void (*atmos_log_fn)(const char *fmt, ...);
 
+#define ATMOS_MODE_AUTO         0
+#define ATMOS_MODE_HOME_THEATER 1
+#define ATMOS_MODE_HEADPHONES   2
+
 int  atmos_start(int sample_rate, atmos_log_fn log_fn);
 void atmos_stop(void);
 int  atmos_is_active(void);
 int  atmos_max_dyn(void);
+int  atmos_is_headphones(void);
 
+void atmos_set_output_mode(int mode);
 void atmos_set_center_fill(float gain);
 void atmos_set_height_gain(float gain);
 void atmos_push_bed_idx(int bed_idx, const float *interleaved, unsigned frames, int nch);

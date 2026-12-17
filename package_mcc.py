@@ -15,6 +15,7 @@ files = {
     win + 'winhttp.dll': 'halo4-atmos/winhttp.dll',
     win + 'HaloCEAtmos.dll': 'halo-ce/HaloCEAtmos.dll',
     win + 'HaloXAudioAtmos.dll': 'halo-xaudio/HaloXAudioAtmos.dll',
+    win + 'MCCSpatialAudio.ini': 'MCCSpatialAudio.ini',
 }
 
 def build(output, test=False):
@@ -28,7 +29,7 @@ def build(output, test=False):
 
 if __name__=='__main__':
     output=Path(sys.argv[1]).resolve()
-    setup=output.with_name('MCC-Spatial-Setup-v3.12.exe')
+    setup=output.with_name('MCC-Spatial-Setup-v3.13.exe')
     build(setup)
     with zipfile.ZipFile(output,'x',zipfile.ZIP_DEFLATED) as z:
         z.write(setup,setup.name)

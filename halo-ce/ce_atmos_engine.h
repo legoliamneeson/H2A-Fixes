@@ -16,9 +16,34 @@
 
 namespace ce_atmos {
 
-static constexpr int MAX_DYN = 32;
+static constexpr int MAX_DYN = 112;
 static constexpr int RING_FRAMES = 8192;
 static constexpr int RING_MASK = RING_FRAMES - 1;
+
+enum OutputMode {
+  MODE_AUTO = 0,
+  MODE_HOME_THEATER = 1,
+  MODE_HEADPHONES = 2
+};
+
+inline int load_output_mode_ini() {
+  HMODULE self = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(&load_output_mode_ini), &self) || !self)
+    return MODE_AUTO;
+  wchar_t path[MAX_PATH]{};
+  GetModuleFileNameW(self, path, MAX_PATH);
+  wchar_t *slash = wcsrchr(path, L'\\');
+  if (slash) *(slash + 1) = L'\0';
+  wcscat_s(path, L"MCCSpatialAudio.ini");
+  wchar_t buf[64]{};
+  GetPrivateProfileStringW(L"Audio", L"OutputMode", L"Auto", buf, 64, path);
+  if (_wcsicmp(buf, L"Headphones") == 0 || _wcsicmp(buf, L"Headphone") == 0 || wcscmp(buf, L"2") == 0)
+    return MODE_HEADPHONES;
+  if (_wcsicmp(buf, L"HomeTheater") == 0 || _wcsicmp(buf, L"Speakers") == 0 || wcscmp(buf, L"1") == 0)
+    return MODE_HOME_THEATER;
+  return MODE_AUTO;
+}
 
 static const GUID kCLSID_MMDeviceEnumerator = {0xBCDE0395,0xE52F,0x467C,{0x8E,0x3D,0xC4,0x57,0x92,0x91,0x69,0x2E}};
 static const GUID kIID_IMMDeviceEnumerator  = {0xA95664D2,0x9614,0x4F35,{0xA7,0x46,0xDE,0x8D,0xB6,0x36,0x17,0xE6}};
@@ -32,6 +57,7 @@ struct ObjBuf {
   volatile float sx, sy, sz;
   volatile int pos_valid;
   float cur_sx, cur_sy, cur_sz;
+  float azimuth, elevation, radius;
   int cur_init;
   int primed;
   float last_s;
@@ -54,6 +80,8 @@ public:
   volatile int active = 0;
   volatile int stop_flag = 0;
   volatile int max_dyn = 0;
+  volatile int output_mode = MODE_AUTO;
+  volatile int is_headphones = 0;
   volatile LONG stat_obj_under = 0;
   volatile LONG stat_obj_active_peak = 0;
   volatile LONG stat_pushes = 0;
@@ -213,6 +241,11 @@ private:
     // 1) Keeps Windows Dolby Atmos MAT locked ON 100% of the time (zero soundbar popups)
     // 2) Renders overflow elevated voices smoothly with zero slot-stealing cutoffs!
     sac->GetNativeStaticObjectTypeMask(&native_mask);
+    output_mode = load_output_mode_ini();
+    {
+      bool detected_hp = (md >= 64) || ((static_cast<unsigned>(native_mask) & 0x3c000u) != 0);
+      is_headphones = (output_mode == MODE_HEADPHONES) || (output_mode == MODE_AUTO && detected_hp);
+    }
     if ((native_mask & 0x1e00) == 0x1e00) {
       static_mask = static_cast<AudioObjectType>(0x1e00);
       top_count = 4;
@@ -259,7 +292,9 @@ private:
 
     max_dyn = (int)md;
     active = 1;
-    if (log) log("[ok] [Atmos] Spatial Audio Active! staticMask=0x%x maxDynObjects=%u rate=48000 Hz", (unsigned)static_mask, (unsigned)md);
+    if (log) log("[ok] [Atmos] Spatial Audio Active! mode=%s (cfg=%d) staticMask=0x%x maxDynObjects=%u rate=48000 Hz",
+                 is_headphones ? "Headphones (Dolby Atmos for Headphones)" : "HomeTheater",
+                 (int)output_mode, (unsigned)static_mask, (unsigned)md);
     if (init_ev) SetEvent(init_ev);
 
     while (!stop_flag) {
@@ -332,12 +367,28 @@ private:
 
           if (o.pos_valid) {
             float tx = o.sx, ty = o.sy, tz = o.sz;
-            if (!o.cur_init) { o.cur_sx = tx; o.cur_sy = ty; o.cur_sz = tz; o.cur_init = 1; }
-            else {
-              o.cur_sx += (tx - o.cur_sx) * 0.12f;
-              o.cur_sy += (ty - o.cur_sy) * 0.12f;
-              o.cur_sz += (tz - o.cur_sz) * 0.12f;
+            float h = hypotf(tx, tz);
+            float r = hypotf(h, ty);
+            float az = h > 0.001f ? atan2f(tx, -tz) : o.azimuth;
+            float el = atan2f(ty, h);
+            if (!o.cur_init) {
+              o.azimuth = az; o.elevation = el; o.radius = r;
+              o.cur_sx = tx; o.cur_sy = ty; o.cur_sz = tz;
+              o.cur_init = 1;
+            } else {
+              float dt = (float)frames / 48000.0f;
+              float tau = is_headphones ? 0.025f : 0.075f;
+              float alpha = 1.0f - expf(-dt / tau);
+              float delta = remainderf(az - o.azimuth, 6.283185307f);
+              float limit = (is_headphones ? 48.0f : 24.0f) * dt;
+              o.azimuth += fminf(limit, fmaxf(-limit, delta * alpha));
+              o.elevation += (el - o.elevation) * alpha;
+              o.radius += (r - o.radius) * alpha;
             }
+            float plane = o.radius * cosf(o.elevation);
+            o.cur_sx = plane * sinf(o.azimuth);
+            o.cur_sy = o.radius * sinf(o.elevation);
+            o.cur_sz = -plane * cosf(o.azimuth);
             dyn_obj[i]->SetPosition(o.cur_sx, o.cur_sy, o.cur_sz);
           } else {
             dyn_obj[i]->SetPosition(0.0f, 1.0f, -1.0f);

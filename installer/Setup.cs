@@ -9,13 +9,13 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 class Setup {
-    const string Title = "MCC Spatial Audio 3.12";
+    const string Title = "MCC Spatial Audio 3.13";
     const string Bin = @"MCC\Binaries\Win64\";
     const string Miles = @"halo2\mss64.dll", Original = @"halo2\mss64_orig.dll";
     const string Stock = "CD133A07CF8F804B373B76CBEF02652E7FB71D75F603D4923C090DC2AED33142";
     static readonly string[] Names = { Bin+"winhttp.dll", Bin+"HaloCEAtmos.dll", Bin+"HaloXAudioAtmos.dll",
         Bin+"H4AudioProbe.addon64", Bin+"HaloCEAudio.addon64", Miles, Original, @"halo2\mss64_tweaks.ini",
-        Bin+"version.dll", Bin+"H2AStutterFix.ini" };
+        Bin+"version.dll", Bin+"H2AStutterFix.ini", Bin+"MCCSpatialAudio.ini" };
     static string Hash(string path) {
         using (var sha=SHA256.Create())
         using (var f=File.OpenRead(path)) return BitConverter.ToString(sha.ComputeHash(f)).Replace("-","");
@@ -40,7 +40,7 @@ class Setup {
         if(!File.Exists(Bin+"MCC-Win64-Shipping.exe")) throw new IOException("Choose the game root containing MCC\\Binaries\\Win64.");
         foreach(string d in new[]{"MCC",@"MCC\Binaries",Bin,"halo2","MCC-Audio-Backups"}) CheckPath(d);
         var plan=new Dictionary<string,string>();
-        var backup=Path.Combine("MCC-Audio-Backups","before-3.12");
+        var backup=Path.Combine("MCC-Audio-Backups","before-3.13");
         CheckPath(backup);
         if(restore) {
             var manifest=Path.Combine(backup,"files.txt");

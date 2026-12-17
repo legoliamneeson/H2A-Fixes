@@ -2,8 +2,11 @@
 #include "../shared/stream.h"
 #include "redirect.h"
 namespace h4mix {
-// Keep the voice send unchanged while reducing the angle boost.
-inline float renderElevation(float radians, bool strong) {
+// Keep the voice send unchanged. On Home Theater, apply gentle elevation lift
+// for up-firing drivers; on Dolby Atmos for Headphones, preserve natural angles.
+inline float renderElevation(float radians, bool strong, bool headphones = false) {
+  if (headphones)
+    return std::clamp(radians, -1.55f, 1.55f);
   return std::clamp((strong ? 1.95f : 1.65f) * radians, 0.f, 1.55f);
 }
 inline float audio[maxVoices][2048];
@@ -15,6 +18,7 @@ struct Reader {
     uint64_t primed, partialAt;
   };
   Track tracks[maxVoices]{};
+  bool headphones = false;
   int pull(mcc::Voice *voices, unsigned frames, ULONGLONG now) {
     if (!frames || frames > 2048)
       throw E_INVALIDARG;
@@ -55,14 +59,14 @@ struct Reader {
         }
         t.primed = 0;
         id = p.instance;
-        const float e = renderElevation(p.ray.elevation, stats.strong.load());
+        const float e = renderElevation(p.ray.elevation, stats.strong.load(), headphones);
         const auto angle = p.ray.azimuth;
         mcc::Point target{std::sin(angle) * std::cos(e), std::sin(e),
                           -std::cos(angle) * std::cos(e)};
         if (t.id != id)
           t = {id, target, false};
         else {
-          float blend = 1 - std::exp(-float(frames) / 3800.f);
+          float blend = 1 - std::exp(-float(frames) / (headphones ? 1200.f : 3800.f));
           t.position.x += (target.x - t.position.x) * blend;
           t.position.y += (target.y - t.position.y) * blend;
           t.position.z += (target.z - t.position.z) * blend;
@@ -116,6 +120,7 @@ inline void render(unsigned generation) {
   if (!stream.limit)
     throw HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
   Reader reader;
+  reader.headphones = stream.endpoint.headphones;
   stats.status = S_OK;
   while (stats.present.load() + 1500 > GetTickCount64() &&
          stats.generation == generation) {

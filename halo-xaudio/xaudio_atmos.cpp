@@ -742,9 +742,9 @@ static void __cdecl hk_x3d_redist(const void *inst, const X3DListener *lis, cons
   float len = sqrtf(px*px + py*py + pz*pz);
   if (len > 1e-5f) { px /= len; py /= len; pz /= len; }
 
-  float sy = 0.0f;
+  float sy = g_renderer.is_headphones ? py : 0.0f;
   float sx = px, sz = pz;
-  if (py > 0.05f) {
+  if (!g_renderer.is_headphones && py > 0.05f) {
     float t = clampf((py - 0.05f) / 0.60f, 0.0f, 1.0f);
     float dome_y = powf(t, 0.72f) * 0.95f;
     float dome_h = sqrtf(1.0f - dome_y * dome_y);
@@ -753,7 +753,9 @@ static void __cdecl hk_x3d_redist(const void *inst, const X3DListener *lis, cons
     else { sx = 0.0f; sz = 0.0f; }
     sy = dome_y;
   }
-  float rad = 1.0f + 0.8f * clampf(dist / 25.0f, 0.0f, 1.0f);
+  float rad = g_renderer.is_headphones
+    ? (0.45f + 1.0f * clampf(dist / 25.0f, 0.0f, 1.0f))
+    : (1.0f + 0.8f * clampf(dist / 25.0f, 0.0f, 1.0f));
   sx *= rad; sy *= rad; sz *= rad;
 
   uint32_t dstCh = dsp->DstChannelCount;

@@ -53,6 +53,7 @@ typedef struct {
     volatile float sx, sy, sz;
     volatile int pos_valid;
     float cur_sx, cur_sy, cur_sz;
+    float azimuth, elevation, radius;
     int cur_init;
     int primed;
     LONG waiting_wr;
@@ -95,7 +96,18 @@ void atmos_set_height_gain(float gain)
 static volatile int g_active;
 static volatile int g_stop;
 static volatile int g_max_dyn;
+static volatile int g_output_mode = ATMOS_MODE_AUTO;
+static volatile int g_is_headphones = 0;
 static int g_sr = 48000;
+
+void atmos_set_output_mode(int mode)
+{
+    if (mode != ATMOS_MODE_HOME_THEATER && mode != ATMOS_MODE_HEADPHONES)
+        mode = ATMOS_MODE_AUTO;
+    g_output_mode = mode;
+}
+
+int atmos_is_headphones(void) { return g_is_headphones; }
 static atmos_log_fn g_log;
 static HANDLE g_thread;
 static HANDLE g_init_ev;
@@ -255,6 +267,11 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
     if (max_dyn > ATMOS_MAX_DYN) max_dyn = ATMOS_MAX_DYN;
 
     ISpatialAudioClient_GetNativeStaticObjectTypeMask(sac, &static_mask);
+    {
+        int detected_hp = (max_dyn >= 64) || (((unsigned)static_mask & 0x3C000u) != 0);
+        g_is_headphones = (g_output_mode == ATMOS_MODE_HEADPHONES) ||
+                          (g_output_mode == ATMOS_MODE_AUTO && detected_hp);
+    }
     for (c = 0; c < ATMOS_BED_CH; c++) {
         if (static_mask & BED_TYPES[c]) want_mask |= BED_TYPES[c];
     }
@@ -308,8 +325,9 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
 
     g_max_dyn = (int)max_dyn;
     g_active = 1;
-    alog("[ok] [SpatialAtmos] Active! staticMask=0x%x, maxDynObjects=%u, rate=%lu Hz",
-         (unsigned)want_mask, (unsigned)max_dyn, (unsigned long)wfx.nSamplesPerSec);
+    alog("[ok] [SpatialAtmos] Active! mode=%s (cfg=%d) staticMask=0x%x, maxDynObjects=%u, rate=%lu Hz",
+         g_is_headphones ? "Headphones (Dolby Atmos for Headphones)" : "HomeTheater",
+         g_output_mode, (unsigned)want_mask, (unsigned)max_dyn, (unsigned long)wfx.nSamplesPerSec);
     SetEvent(g_init_ev);
 
     /* Activate static bed objects inside first update loop */
@@ -354,7 +372,8 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                 copy[bi] = (avail > 0) ? ((UINT32)avail < frames ? (UINT32)avail : frames) : 0;
                 AtmosBedBuf *bed = &g_beds[bi];
                 fill_start[bi] = bed->fill;
-                if (g_center_fill > 0 && copy[bi]) {
+                float eff_center_fill = g_is_headphones ? 0.0f : g_center_fill;
+                if (eff_center_fill > 0 && copy[bi]) {
                     /* Extract shared front content only on center-silent streams. */
                     float mid = 0, side = 0, fc = 0;
                     for (UINT32 f = 0; f < copy[bi]; f++) {
@@ -363,7 +382,7 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                         side += (p[0]-p[1]) * (p[0]-p[1]);
                         fc += p[2]*p[2];
                     }
-                    float target = fc < 1e-8f ? g_center_fill * fmaxf(0, (mid-side)/(mid+side+1e-9f)) : 0;
+                    float target = fc < 1e-8f ? eff_center_fill * fmaxf(0, (mid-side)/(mid+side+1e-9f)) : 0;
                     bed->fill += (target - bed->fill) * (target > bed->fill ? 0.12f : 1.0f);
                 } else bed->fill = 0;
                 bed->played += copy[bi];
@@ -486,7 +505,8 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                             }
                             float hp = 0.94f * (y1 + s - x1); /* ~480 Hz HPF */
                             x1 = s; y1 = hp;
-                            dst[f] = hp * g_height_gain * 0.22f;
+                            float eff_height = g_is_headphones ? 0.0f : g_height_gain;
+                            dst[f] = hp * eff_height * 0.22f;
                             if (f < extra_len) dst[f] = tanhf(dst[f] + extra[c][f]);
                         }
                         g_top_hpf_x1[t] = x1;
@@ -563,17 +583,31 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
 
                 if (o->pos_valid) {
                     float tx = o->sx, ty = o->sy, tz = o->sz;
+                    float h = hypotf(tx, tz);
+                    float r = hypotf(h, ty);
+                    float az = h > 0.001f ? atan2f(tx, -tz) : o->azimuth;
+                    float el = atan2f(ty, h);
                     if (!o->cur_init) {
+                        o->azimuth = az; o->elevation = el; o->radius = r;
                         o->cur_sx = tx; o->cur_sy = ty; o->cur_sz = tz;
                         o->cur_init = 1;
                     } else {
-                        /* Smooth exponential slew (~80ms) so panning glides cleanly across speakers */
-                        o->cur_sx += (tx - o->cur_sx) * 0.12f;
-                        o->cur_sy += (ty - o->cur_sy) * 0.12f;
-                        o->cur_sz += (tz - o->cur_sz) * 0.12f;
+                        /* Spherical angular smoothing: crisp 25ms on headphones, 75ms on speakers */
+                        float dt = (float)frames / (float)g_sr;
+                        float tau = g_is_headphones ? 0.025f : 0.075f;
+                        float alpha = 1.0f - expf(-dt / tau);
+                        float delta = remainderf(az - o->azimuth, 6.283185307f);
+                        float limit = (g_is_headphones ? 48.0f : 24.0f) * dt;
+                        o->azimuth += fminf(limit, fmaxf(-limit, delta * alpha));
+                        o->elevation += (el - o->elevation) * alpha;
+                        o->radius += (r - o->radius) * alpha;
                     }
+                    float plane = o->radius * cosf(o->elevation);
+                    o->cur_sx = plane * sinf(o->azimuth);
+                    o->cur_sy = o->radius * sinf(o->elevation);
+                    o->cur_sz = -plane * cosf(o->azimuth);
                     positioned = SUCCEEDED(ISpatialAudioObject_SetPosition(dyn_obj[i], o->cur_sx, o->cur_sy, o->cur_sz))
-                                 && o->cur_sy > 0.12f;
+                                 && (g_is_headphones || o->cur_sy > 0.12f);
                 } else {
                     ISpatialAudioObject_SetPosition(dyn_obj[i], 0.0f, 0.0f, -2.5f);
                 }
