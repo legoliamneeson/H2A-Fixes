@@ -6,6 +6,30 @@
 #ifdef H4_SPATIAL
 #include "redirect.h"
 #endif
+#include "../../ray-audio/mcc_ray_audio.h"
+
+struct H4RayEq {
+  float lp1[2]{}, lp2[2]{};
+  float glo = 1.f, gmi = 1.f, ghi = 1.f;
+  void process(float *pcm, unsigned n, int ch, const MccRayVoiceParams &p) {
+    if (!p.valid) return;
+    if (std::abs(glo - 1.f) < 0.002f && std::abs(gmi - 1.f) < 0.002f && std::abs(ghi - 1.f) < 0.002f &&
+        std::abs(p.eq_low - 1.f) < 0.002f && std::abs(p.eq_mid - 1.f) < 0.002f && std::abs(p.eq_high - 1.f) < 0.002f)
+      return;
+    constexpr float a1 = 0.06335f, a2 = 0.3675f, slew = 0.0007f;
+    float l1 = lp1[ch], l2 = lp2[ch];
+    for (unsigned i = 0; i < n; ++i) {
+      glo += (p.eq_low - glo) * slew;
+      gmi += (p.eq_mid - gmi) * slew;
+      ghi += (p.eq_high - ghi) * slew;
+      float x = pcm[i];
+      l1 += a1 * (x - l1);
+      l2 += a2 * (x - l2);
+      pcm[i] = l1 * glo + (l2 - l1) * gmi + (x - l2) * ghi;
+    }
+    lp1[ch] = l1; lp2[ch] = l2;
+  }
+};
 #include <AK/AkWwiseSDKVersion.h>
 #include <AK/SoundEngine/Common/AkSoundEngine.h>
 #include <AK/SoundEngine/Common/IAkPlugin.h>
@@ -41,6 +65,8 @@ struct Params final : AK::IAkPluginParam {
 };
 struct Slot {
   std::atomic<bool> held{false};
+  std::atomic<uint64_t> emitter_id{0};
+  MccRayVoiceParams ray_params{};
 #ifndef H4_SPATIAL
   VoiceTap tap;
 #endif
@@ -64,6 +90,7 @@ struct Effect final : AK::IAkInPlaceEffectPlugin {
   unsigned peakBand = 0;
   unsigned index = 0, depth = 0;
   float masterGain = 1.f;
+  H4RayEq ray_eq{};
 #endif
   uint64_t instance = 0;
   AKRESULT Init(AK::IAkPluginMemAlloc *, AK::IAkEffectPluginContext *c,
@@ -96,6 +123,8 @@ struct Effect final : AK::IAkInPlaceEffectPlugin {
 #ifdef H4_SPATIAL
     if (sink) {
       h4mix::queues[index].ended.store(instance, std::memory_order_release);
+      sink->emitter_id.store(0, std::memory_order_release);
+      sink->ray_params = {};
       sink->held = false;
     }
 #else
@@ -199,6 +228,15 @@ struct Effect final : AK::IAkInPlaceEffectPlugin {
     }
     if (b->NumChannels() == 2)
       ++h4mix::stats.stereo;
+    if (sink) {
+      sink->emitter_id.store(context->GetGameObjectID(), std::memory_order_relaxed);
+      if (sink->ray_params.valid) {
+        ray_eq.process(b->GetChannel(0), b->uValidFrames, 0, sink->ray_params);
+        if (b->NumChannels() == 2) {
+          ray_eq.process(b->GetChannel(1), b->uValidFrames, 1, sink->ray_params);
+        }
+      }
+    }
     h4mix::Ray ray{pair.Azimuth(), pair.Elevation(), pair.Distance()};
     if (authored) {
       if (!depth) return;

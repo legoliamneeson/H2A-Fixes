@@ -44,6 +44,7 @@ extern "C" void *wh_resolve(int idx) {
 namespace {
 using namespace voicecheck;
 wchar_t path[MAX_PATH]{};
+MccRayApi g_ray{};
 std::atomic_flag busy = ATOMIC_FLAG_INIT;
 void logline(const char *format, ...) {
   FILE *f = _wfsopen(path, L"a", _SH_DENYNO);
@@ -201,6 +202,24 @@ struct Run {
         stop();
       return;
     }
+    if (active && listener && position && g_ray.set_listener && g_ray.update_voice) {
+      AkListenerPosition view{};
+      if (listener(0, view) == AK_Success) {
+        g_ray.set_listener(MCC_GAME_HALO4,
+                           view.Position.X, view.Position.Y, view.Position.Z,
+                           view.OrientationFront.X, view.OrientationFront.Y, view.OrientationFront.Z,
+                           view.OrientationTop.X, view.OrientationTop.Y, view.OrientationTop.Z);
+        for (auto &slot : h4fx::slots) {
+          if (!slot.held.load(std::memory_order_relaxed)) continue;
+          uint64_t eid = slot.emitter_id.load(std::memory_order_relaxed);
+          if (!eid || eid == AK_INVALID_GAME_OBJECT) continue;
+          AkSoundPosition src{};
+          if (position(eid, src) == AK_Success) {
+            g_ray.update_voice(eid, MCC_GAME_HALO4, src.Position.X, src.Position.Y, src.Position.Z, &slot.ray_params);
+          }
+        }
+      }
+    }
     if (!active) {
       active = true;
       nextProbe = now + 250;
@@ -355,6 +374,14 @@ HANDLE g_worker = nullptr;
 DWORD WINAPI worker_proc(LPVOID) {
   logline("standalone winhttp.dll proxy started (no ReShade, debug hotkeys disabled)");
   {
+    wchar_t dir[MAX_PATH]{};
+    wcsncpy_s(dir, path, _TRUNCATE);
+    auto dslash = wcsrchr(dir, L'\\');
+    if (dslash) *dslash = 0;
+    if (mcc_ray_load_api(&g_ray, dir)) {
+      g_ray.init(MCC_GAME_HALO4, nullptr);
+      logline("MCCRayAudio.dll loaded and initialized");
+    }
     const wchar_t *extras[] = { L"HaloCEAtmos.dll", L"HaloXAudioAtmos.dll" };
     for (const wchar_t *dll : extras) {
       wchar_t p[MAX_PATH]{};

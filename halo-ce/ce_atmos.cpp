@@ -14,6 +14,8 @@
 #include <atomic>
 #include <MinHook.h>
 #include "ce_atmos_engine.h"
+#include "../ray-audio/mcc_ray_audio.h"
+#include "../ray-audio/mcc_ray_dsp.h"
 
 namespace {
 
@@ -75,6 +77,8 @@ static AddDspFn      f_add_dsp      = nullptr;
 static GetAudFn      f_get_aud      = nullptr;
 
 static wchar_t g_logpath[MAX_PATH]{};
+static wchar_t g_dlldir[MAX_PATH]{};
+static MccRayApi g_ray{};
 static FILE *g_log = nullptr;
 static CRITICAL_SECTION g_log_cs;
 static CRITICAL_SECTION g_slot_cs;
@@ -126,6 +130,9 @@ struct TapEntry {
   float cur_dry;
   volatile DWORD last_read_ms;
   volatile DWORD last_attach_ms;
+  volatile float last_aud;
+  MccRayVoiceParams ray_params;
+  MccRayVoiceDsp    ray_dsp;
 };
 static TapEntry g_taps[TAP_MAP_N]{};
 
@@ -189,6 +196,26 @@ static int __stdcall CEAtmosTap_read(FmodDspState *state, float *inbuf, float *o
   if (!te || !te->ch) return 0;
   te->last_read_ms = GetTickCount();
   void *ch = te->ch;
+
+  if (te && te->ray_params.valid) {
+    float raud = clampf(te->last_aud, 0.0f, 1.0f);
+    float rbuf[512];
+    unsigned roff = 0;
+    while (roff < length) {
+      unsigned rblk = length - roff;
+      if (rblk > 512) rblk = 512;
+      if (mcc_ray_dsp_process(&te->ray_dsp, outbuf + (size_t)roff * (size_t)outch, (int)rblk, outch, 48000, &te->ray_params, rbuf) && raud > 0.03f) {
+        // Scale ceiling reflection by FMOD's real distance attenuation and soft-clip to prevent any static!
+        for (unsigned k = 0; k < rblk; ++k) {
+          float rv = rbuf[k] * raud * 0.55f;
+          if (rv > 0.50f || rv < -0.50f) rv = 0.50f * tanhf(rv / 0.50f);
+          rbuf[k] = rv;
+        }
+        g_renderer.push_top_overflow(rbuf, rblk, te->ray_params.ceiling_refl_dir[0], te->ray_params.ceiling_refl_dir[2]);
+      }
+      roff += rblk;
+    }
+  }
 
   int slot = -1;
   int maxd = g_renderer.max_dyn;
@@ -283,6 +310,10 @@ static int hk_set_listener(void *sys, int listener, const Vec *pos, const Vec *v
     if (fwd) { g_lis_fx = fwd->x; g_lis_fy = fwd->y; g_lis_fz = fwd->z; }
     if (up)  { g_lis_ux = up->x;  g_lis_uy = up->y;  g_lis_uz = up->z; }
     g_lis_valid = 1;
+    if (g_ray.set_listener) {
+      g_ray.set_listener(MCC_GAME_HALO1, g_lis_px, g_lis_py, g_lis_pz,
+                         g_lis_fx, g_lis_fy, g_lis_fz, -g_lis_ux, -g_lis_uy, -g_lis_uz);
+    }
     InterlockedIncrement(&g_lis_cnt);
     if (pos && fwd && up && InterlockedIncrement(&g_lis_logs) <= 8) {
       logf("[LISTENER] pos=(%.2f,%.2f,%.2f) fwd=(%.2f,%.2f,%.2f) up=(%.2f,%.2f,%.2f)",
@@ -329,6 +360,10 @@ static int hk_set3d(void *ch, const Vec *pos, const Vec *vel) {
     g_lis_fx = lfwd.x; g_lis_fy = lfwd.y; g_lis_fz = lfwd.z;
     g_lis_ux = lup.x;  g_lis_uy = lup.y;  g_lis_uz = lup.z;
     g_lis_valid = 1;
+    if (g_ray.set_listener) {
+      g_ray.set_listener(MCC_GAME_HALO1, g_lis_px, g_lis_py, g_lis_pz,
+                         g_lis_fx, g_lis_fy, g_lis_fz, -g_lis_ux, -g_lis_uy, -g_lis_uz);
+    }
     InterlockedIncrement(&g_lis_cnt);
     if (InterlockedIncrement(&g_lis_logs) <= 8) {
       logf("[LISTENER] pos=(%.2f,%.2f,%.2f) fwd=(%.2f,%.2f,%.2f) up=(%.2f,%.2f,%.2f)",
@@ -341,6 +376,47 @@ static int hk_set3d(void *ch, const Vec *pos, const Vec *vel) {
   float dy = pos->y - g_lis_py;
   float dz = pos->z - g_lis_pz;
   float dist = sqrtf(dx*dx + dy*dy + dz*dz);
+
+  if (g_ray.update_voice && pos && dist >= 1.2f && dist <= 90.0f) {
+    float raud = 0.25f;
+    if (f_get_aud) {
+      float a = 0.0f;
+      if (f_get_aud(ch, &a, true) == 0) raud = a;
+    }
+    bool ray_attach = false;
+    DWORD rnow = GetTickCount();
+    EnterCriticalSection(&g_slot_cs);
+    TapEntry *te_ray = find_tap_by_ch(ch, raud >= 0.05f);
+    if (te_ray) {
+      te_ray->last_aud = raud;
+      g_ray.update_voice((uint64_t)(uintptr_t)ch, MCC_GAME_HALO1, pos->x, pos->y, pos->z, &te_ray->ray_params);
+      // Cap live ray-attached FMOD DSPs to <= 20 audible channels so FMOD never starves or pops!
+      if (raud >= 0.06f && g_ray.is_active && g_ray.is_active() &&
+          (!te_ray->dsp || ((rnow - te_ray->last_read_ms > 600) && (rnow - te_ray->last_attach_ms > 1000)))) {
+        int active_dsps = 0;
+        for (int ti = 0; ti < TAP_MAP_N; ++ti) {
+          if (g_taps[ti].dsp && (rnow - g_taps[ti].last_read_ms < 500)) ++active_dsps;
+        }
+        if (active_dsps < 20) {
+          te_ray->last_attach_ms = rnow;
+          ray_attach = true;
+        }
+      }
+    }
+    LeaveCriticalSection(&g_slot_cs);
+    if (ray_attach && g_system && f_create_dsp && f_add_dsp) {
+      FmodDspDesc desc = make_tap_desc();
+      void *dsp = nullptr;
+      if (f_create_dsp(g_system, &desc, &dsp, true) == 0 && dsp) {
+        if (f_add_dsp(ch, dsp, nullptr) == 0) {
+          EnterCriticalSection(&g_slot_cs);
+          TapEntry *te2 = find_tap_by_ch(ch, true);
+          if (te2) { te2->dsp = dsp; te2->last_read_ms = rnow; }
+          LeaveCriticalSection(&g_slot_cs);
+        }
+      }
+    }
+  }
   if (dist < 1.2f || dist > 120.0f) {
     // Near-player or invalid: release any slot owned by this channel
     for (int i = 0; i < ce_atmos::MAX_DYN; ++i) {
@@ -553,6 +629,7 @@ static void attach_halo1(HMODULE mod) {
   if (!sig_ok(b + RVA_SYS_SETLISTENER, SIG_SETLISTENER, sizeof SIG_SETLISTENER)) {
     logf("[skip] SystemI::set3DListenerAttributes sig mismatch");
   } else {
+    MH_RemoveHook(t_lis);
     MH_STATUS s1 = MH_CreateHook(t_lis, (void *)hk_set_listener, (void **)&o_set_listener);
     MH_STATUS s2 = (s1 == MH_OK) ? MH_EnableHook(t_lis) : s1;
     if (s2 == MH_OK) {
@@ -567,6 +644,7 @@ static void attach_halo1(HMODULE mod) {
   if (!sig_ok(b + RVA_CH_SET3D, SIG_SET3D, sizeof SIG_SET3D)) {
     logf("[skip] ChannelI::set3DAttributes sig mismatch");
   } else {
+    MH_RemoveHook(t_3d);
     MH_STATUS s1 = MH_CreateHook(t_3d, (void *)hk_set3d, (void **)&o_set3d);
     MH_STATUS s2 = (s1 == MH_OK) ? MH_EnableHook(t_3d) : s1;
     if (s2 == MH_OK) {
@@ -628,8 +706,14 @@ BOOL WINAPI DllMain(HMODULE self, DWORD reason, LPVOID) {
     InitializeCriticalSection(&g_log_cs);
     InitializeCriticalSection(&g_slot_cs);
     GetModuleFileNameW(self, g_logpath, MAX_PATH);
+    wcsncpy_s(g_dlldir, g_logpath, _TRUNCATE);
+    wchar_t *ds = wcsrchr(g_dlldir, L'\\');
+    if (ds) *ds = 0;
     wchar_t *s = wcsrchr(g_logpath, L'\\');
     if (s) wcscpy_s(s + 1, MAX_PATH - (s + 1 - g_logpath), L"HaloCEAtmos.log");
+    if (mcc_ray_load_api(&g_ray, g_dlldir)) {
+      g_ray.init(MCC_GAME_HALO1, nullptr);
+    }
     g_worker = CreateThread(nullptr, 0, worker_proc, nullptr, 0, nullptr);
   } else if (reason == DLL_PROCESS_DETACH) {
     g_stop.store(true);

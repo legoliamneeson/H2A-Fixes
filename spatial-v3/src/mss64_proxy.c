@@ -19,6 +19,55 @@
 #include <mmreg.h>
 #include "spatial_atmos.h"
 #include "mss64_fwd_tbl.h"
+#include "../../ray-audio/mcc_ray_audio.h"
+#include "../../ray-audio/mcc_ray_dsp.h"
+
+static MccRayApi g_ray;
+static volatile LONG g_h2_cam_logs = 0;
+static void logf_raw(const char *fmt, ...);
+
+/* Read Halo 2 world-space Blam! camera from verified halo2.dll + 0x15F297C (s_observer_result[0]) */
+static int h2_read_world_camera(float wpos[3], float wfwd[3], float wup[3], float wright[3])
+{
+    HMODULE hm = GetModuleHandleA("halo2.dll");
+    if (!hm) return 0;
+    const float *base = (const float *)((const unsigned char *)hm + 0x15F297C);
+    if (IsBadReadPtr(base, 128)) return 0;
+    wpos[0] = base[0]; wpos[1] = base[1]; wpos[2] = base[2];
+    if (!isfinite(wpos[0]) || !isfinite(wpos[1]) || !isfinite(wpos[2]) ||
+        (fabsf(wpos[0]) < 0.001f && fabsf(wpos[1]) < 0.001f && fabsf(wpos[2]) < 0.001f) ||
+        fabsf(wpos[0]) > 50000.0f || fabsf(wpos[1]) > 50000.0f || fabsf(wpos[2]) > 50000.0f) {
+        return 0;
+    }
+    /* Auto-detect exact orthonormal (forward, up) pair anywhere in s_observer_result (+0x0C..+0x60) */
+    int got_ori = 0, ori_off = -1;
+    for (int o = 3; o <= 24; o++) {
+        float fx = base[o], fy = base[o+1], fz = base[o+2];
+        float ux = base[o+3], uy = base[o+4], uz = base[o+5];
+        float fl = sqrtf(fx*fx + fy*fy + fz*fz);
+        float ul = sqrtf(ux*ux + uy*uy + uz*uz);
+        if (fl > 0.95f && fl < 1.05f && ul > 0.95f && ul < 1.05f) {
+            float dot = (fx*ux + fy*uy + fz*uz) / (fl * ul);
+            if (fabsf(dot) < 0.05f) {
+                wfwd[0] = fx/fl; wfwd[1] = fy/fl; wfwd[2] = fz/fl;
+                wup[0]  = ux/ul; wup[1]  = uy/ul; wup[2]  = uz/ul;
+                ori_off = o * 4;
+                got_ori = 1;
+                break;
+            }
+        }
+    }
+    if (!got_ori) return 0;
+    /* Blam! right-handed: right = forward x up */
+    wright[0] = wfwd[1]*wup[2] - wfwd[2]*wup[1];
+    wright[1] = wfwd[2]*wup[0] - wfwd[0]*wup[2];
+    wright[2] = wfwd[0]*wup[1] - wfwd[1]*wup[0];
+    if (InterlockedIncrement(&g_h2_cam_logs) <= 6) {
+        logf_raw("[WORLD_CAM] h2 ori=+0x%x wpos=(%.2f,%.2f,%.2f) wfwd=(%.2f,%.2f,%.2f) wup=(%.2f,%.2f,%.2f)",
+                 ori_off, wpos[0], wpos[1], wpos[2], wfwd[0], wfwd[1], wfwd[2], wup[0], wup[1], wup[2]);
+    }
+    return 1;
+}
 
 typedef int            S32;
 typedef unsigned int   U32;
@@ -1332,6 +1381,38 @@ S32 Hook_AIL_calculate_3D_channel_levels(
             if (rl > 1e-5f) { rix /= rl; riy /= rl; riz /= rl; } else { rix = 0.0f; riy = 0.0f; riz = -1.0f; }
 
             /* Project onto Windows Spatial Audio basis (+X right, +Y up, -Z front) */
+            if (g_ray.set_listener && g_ray.update_voice) {
+                float wpos[3], wfwd[3], wup[3], wright[3];
+                if (h2_read_world_camera(wpos, wfwd, wup, wright)) {
+                    /* Miles listener-local is in METERS while wpos is in BLAM UNITS (1 unit = 3.048 m)! */
+                    const float METERS_TO_BLAM = 1.0f / 3.048f;
+                    float lf = dx * METERS_TO_BLAM;
+                    float lu = dy * METERS_TO_BLAM;
+                    float lr = -dz * METERS_TO_BLAM;
+                    float ex = wpos[0] + lf*wfwd[0] + lr*wright[0] + lu*wup[0];
+                    float ey = wpos[1] + lf*wfwd[1] + lr*wright[1] + lu*wup[1];
+                    float ez = wpos[2] + lf*wfwd[2] + lr*wright[2] + lu*wup[2];
+                    /* Stable spatial voice key (avoids stack src_pos pointer collision!) */
+                    uint64_t vkey = ((uint64_t)(uint32_t)(int)(ex * 2.0f) << 32) ^
+                                    ((uint64_t)(uint32_t)(int)(ey * 2.0f) << 16) ^
+                                    (uint64_t)(uint32_t)(int)(ez * 2.0f) ^ 0x48320001ULL;
+                    g_ray.set_listener(MCC_GAME_HALO2, wpos[0], wpos[1], wpos[2],
+                                       wfwd[0], wfwd[1], wfwd[2], wup[0], wup[1], wup[2]);
+                    MccRayVoiceParams rp;
+                    /* Protect Center-channel dialogue (levels[2]) and near-player voices from ever cutting out */
+                    if (dist >= 1.5f && levels[2] < 0.18f &&
+                        g_ray.update_voice(vkey, MCC_GAME_HALO2, ex, ey, ez, &rp) && rp.valid) {
+                        float occ_scale = 0.25f * rp.eq_low + 0.50f * rp.eq_mid + 0.25f * rp.eq_high;
+                        if (occ_scale < 0.58f) occ_scale = 0.58f;
+                        if (occ_scale < 0.995f) {
+                            for (int ci = 0; ci < 8; ci++) {
+                                if (ci == 2) continue; /* never attenuate Center dialogue channel */
+                                levels[ci] *= occ_scale;
+                            }
+                        }
+                    }
+                }
+            }
             float px = dx*rix + dy*riy + dz*riz;
             float py = dx*ux  + dy*uy  + dz*uz;
             float pf = dx*fx  + dy*fy  + dz*fz;
@@ -1366,9 +1447,9 @@ S32 Hook_AIL_calculate_3D_channel_levels(
                 }
             }
 
-            /* Smoothstep near-player front-snap (inside 0.75 units: Chief's own gunshots stay dry in front!) */
-            if (dist < 0.75f) {
-                float t = clampf((dist - 0.15f) / 0.60f, 0.0f, 1.0f);
+            /* Smoothstep near-player front-snap (inside 1.5m: Chief's own gunshots & grenade throws stay dry!) */
+            if (dist < 1.5f) {
+                float t = clampf((dist - 0.5f) / 1.0f, 0.0f, 1.0f);
                 t = t * t * (3.0f - 2.0f * t);
                 px = px * t;
                 py = py * t;
@@ -1623,6 +1704,16 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         load_config();
         AddVectoredExceptionHandler(1, crash_handler);
         logf_raw("mss64 spatial proxy v3.12 loaded from %s (tweaks %s)", g_dir, cfg.enabled ? "ENABLED" : "disabled");
+        {
+            wchar_t wdir[MAX_PATH] = {0};
+            wchar_t wray[MAX_PATH] = {0};
+            MultiByteToWideChar(CP_ACP, 0, g_dir, -1, wdir, MAX_PATH);
+            _snwprintf(wray, MAX_PATH - 1, L"%s..\\MCC\\Binaries\\Win64", wdir);
+            if (mcc_ray_load_api(&g_ray, wray) || mcc_ray_load_api(&g_ray, wdir)) {
+                g_ray.init(MCC_GAME_HALO2, NULL);
+                logf_raw("  [ok] MCCRayAudio.dll connected for Halo 2 raytraced audio");
+            }
+        }
         {
             char exe[MAX_PATH] = "?";
             GetModuleFileNameA(NULL, exe, MAX_PATH);

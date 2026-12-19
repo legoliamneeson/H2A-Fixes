@@ -1,0 +1,7 @@
+deps/
+meshes/
+phonon.dll
+*.exe
+*.obj
+*.lib
+*.log
