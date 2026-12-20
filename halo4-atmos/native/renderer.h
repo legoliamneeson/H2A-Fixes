@@ -121,6 +121,7 @@ inline void render(unsigned generation) {
     throw HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
   Reader reader;
   reader.headphones = stream.endpoint.headphones;
+  stats.steamHrtf = stream.endpoint.steamHrtf;
   stats.status = S_OK;
   while (stats.present.load() + 1500 > GetTickCount64() &&
          stats.generation == generation) {
@@ -129,6 +130,8 @@ inline void render(unsigned generation) {
       stream.topOnly = solo && stats.enabled && lastMute.load() + 100 >= GetTickCount64();
       received = reader.pull(v, n, GetTickCount64());
       return int(received);
+    }, [](float *t0, float *t1, float *t2, float *t3, UINT32 n) {
+      return topRefl.pull(t0, t1, t2, t3, n);
     });
     if (stream.topOnly && stream.topSignal) ++topBlocks;
     if (!stream.topOnly && received > unsigned(stream.active))

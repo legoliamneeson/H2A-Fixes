@@ -380,6 +380,13 @@ DWORD WINAPI worker_proc(LPVOID) {
     if (dslash) *dslash = 0;
     if (mcc_ray_load_api(&g_ray, dir)) {
       g_ray.init(MCC_GAME_HALO4, nullptr);
+      h4fx::rayApi = &g_ray;
+      wcsncpy_s(h4fx::shDir, dir, _TRUNCATE);
+      wchar_t ini_p[MAX_PATH]{};
+      _snwprintf_s(ini_p, MAX_PATH, _TRUNCATE, L"%s\\MCCSpatialAudio.ini", dir);
+      wchar_t sofa_w[MAX_PATH]{};
+      GetPrivateProfileStringW(L"Audio", L"SteamHRTFSofa", L"", sofa_w, MAX_PATH, ini_p);
+      if (sofa_w[0]) WideCharToMultiByte(CP_UTF8, 0, sofa_w, -1, h4fx::shSofa, MAX_PATH, nullptr, nullptr);
       logline("MCCRayAudio.dll loaded and initialized");
     }
     const wchar_t *extras[] = { L"HaloCEAtmos.dll", L"HaloXAudioAtmos.dll" };

@@ -58,6 +58,9 @@ typedef struct MccRayApi {
     pfn_mcc_ray_update_voice update_voice;
     pfn_mcc_ray_remove_voice remove_voice;
     pfn_mcc_ray_is_active    is_active;
+    int  (__cdecl *hrtf_active)(void);
+    void (__cdecl *hrtf_mix_lr)(const float *interleaved_lr, int frames);
+    void (__cdecl *hrtf_mix_top_refl)(const float *mono, int frames, float sx, float sz);
 } MccRayApi;
 
 #ifdef MCC_RAY_AUDIO_EXPORTS
@@ -82,6 +85,9 @@ MCC_RAY_API int  __cdecl mcc_ray_update_voice(
     MccRayVoiceParams *out_params);
 MCC_RAY_API void __cdecl mcc_ray_remove_voice(uint64_t voice_key);
 MCC_RAY_API int  __cdecl mcc_ray_is_active(void);
+MCC_RAY_API int  __cdecl mcc_ray_hrtf_active(void);
+MCC_RAY_API void __cdecl mcc_ray_hrtf_mix_lr(const float *interleaved_lr, int frames);
+MCC_RAY_API void __cdecl mcc_ray_hrtf_mix_top_refl(const float *mono, int frames, float sx, float sz);
 #endif
 
 /* Optional header-only dynamic loader for game mods (zero hard dependency) */
@@ -105,6 +111,9 @@ static inline int mcc_ray_load_api(MccRayApi *api, const wchar_t *search_dir) {
     api->update_voice = (pfn_mcc_ray_update_voice)GetProcAddress(m, "mcc_ray_update_voice");
     api->remove_voice = (pfn_mcc_ray_remove_voice)GetProcAddress(m, "mcc_ray_remove_voice");
     api->is_active    = (pfn_mcc_ray_is_active)GetProcAddress(m, "mcc_ray_is_active");
+    api->hrtf_active  = (int (__cdecl *)(void))GetProcAddress(m, "mcc_ray_hrtf_active");
+    api->hrtf_mix_lr  = (void (__cdecl *)(const float *, int))GetProcAddress(m, "mcc_ray_hrtf_mix_lr");
+    api->hrtf_mix_top_refl = (void (__cdecl *)(const float *, int, float, float))GetProcAddress(m, "mcc_ray_hrtf_mix_top_refl");
     if (!api->init || !api->set_listener || !api->update_voice) {
         FreeLibrary(m);
         api->module = NULL;

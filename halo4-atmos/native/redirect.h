@@ -13,7 +13,7 @@ struct Metrics {
       nonzero{}, fallback{}, stale{}, underruns{}, tails{}, resumed{}, late{}, total{}, summit{}, objects{},
       above{}, peak{}, peakUp{}, capacity{}, bed{}, restarts{};
   std::atomic<ULONGLONG> output{}, present{}, retry{}, fadeUntil{};
-  std::atomic<bool> enabled{true}, strong{true}, running{};
+  std::atomic<bool> enabled{true}, strong{true}, running{}, steamHrtf{false};
   std::atomic<HRESULT> status{S_FALSE};
   std::atomic<unsigned> generation{};
   bool healthy(ULONGLONG now) const {
@@ -64,6 +64,68 @@ struct Queue {
   unsigned cursor = 0;
 };
 inline Queue queues[maxVoices]{};
+struct TopReflAcc {
+  static constexpr unsigned kCap = 8192;
+  static constexpr unsigned kMask = kCap - 1;
+  float acc[kCap * 4]{};
+  LONG rd = 0, wr = 0;
+  CRITICAL_SECTION cs{};
+  TopReflAcc() { InitializeCriticalSection(&cs); }
+  ~TopReflAcc() { DeleteCriticalSection(&cs); }
+  void push(const float *mono, unsigned frames, float sx, float sz) {
+    if (!mono || !frames) return;
+    float hlen = std::hypot(sx, sz);
+    float nx = (hlen > 1e-4f) ? (sx / hlen) : 0.f;
+    float nz = (hlen > 1e-4f) ? (sz / hlen) : -1.f;
+    float r = std::clamp(0.5f + 0.5f * nx, 0.f, 1.f);
+    float f = std::clamp(0.5f - 0.5f * nz, 0.f, 1.f);
+    float g0 = std::sqrt((1.f - r) * f);
+    float g1 = std::sqrt(r * f);
+    float g2 = std::sqrt((1.f - r) * (1.f - f));
+    float g3 = std::sqrt(r * (1.f - f));
+    EnterCriticalSection(&cs);
+    LONG base_wr = rd + 960;
+    if (wr < base_wr) wr = base_wr;
+    LONG w = base_wr;
+    for (unsigned i = 0; i < frames; ++i) {
+      unsigned idx = unsigned((w + LONG(i)) & kMask) * 4;
+      float s = mono[i] * 0.70f;
+      acc[idx + 0] += s * g0;
+      acc[idx + 1] += s * g1;
+      acc[idx + 2] += s * g2;
+      acc[idx + 3] += s * g3;
+    }
+    if (w + LONG(frames) > wr) wr = w + LONG(frames);
+    LeaveCriticalSection(&cs);
+  }
+  bool pull(float *t0, float *t1, float *t2, float *t3, unsigned frames) {
+    if (!frames || !t0 || !t1 || !t2 || !t3) return false;
+    bool has_sig = false;
+    EnterCriticalSection(&cs);
+    LONG avail = wr - rd;
+    if (avail > 0) {
+      unsigned n = std::min(unsigned(avail), frames);
+      for (unsigned i = 0; i < n; ++i) {
+        unsigned idx = unsigned((rd + LONG(i)) & kMask) * 4;
+        float v0 = acc[idx + 0], v1 = acc[idx + 1], v2 = acc[idx + 2], v3 = acc[idx + 3];
+        acc[idx + 0] = acc[idx + 1] = acc[idx + 2] = acc[idx + 3] = 0.f;
+        t0[i] = v0; t1[i] = v1; t2[i] = v2; t3[i] = v3;
+        if (std::abs(v0) > 1e-5f || std::abs(v1) > 1e-5f || std::abs(v2) > 1e-5f || std::abs(v3) > 1e-5f)
+          has_sig = true;
+      }
+      for (unsigned i = n; i < frames; ++i) t0[i] = t1[i] = t2[i] = t3[i] = 0.f;
+      rd += LONG(n);
+    } else {
+      std::fill_n(t0, frames, 0.f);
+      std::fill_n(t1, frames, 0.f);
+      std::fill_n(t2, frames, 0.f);
+      std::fill_n(t3, frames, 0.f);
+    }
+    LeaveCriticalSection(&cs);
+    return has_sig;
+  }
+};
+inline TopReflAcc topRefl{};
 struct Redirect {
   float mix = 0, level = 0, blockPeak = 0;
   Ray last{};
@@ -88,15 +150,23 @@ struct Redirect {
         std::isfinite(ray.distance) && std::abs(ray.azimuth) <= 3.15f &&
         std::abs(ray.elevation) <= 1.58f && ray.distance > .35f) {
       ++stats.positioned;
-      // Elevation is listener-relative, in radians. Keep ear-level sounds dry.
+      const bool isSh = stats.steamHrtf.load() && !authored;
       if (ray.elevation <= .07f)
         ++stats.low;
       if (ray.distance >= 40)
         ++stats.farAway;
-      const float up = std::clamp((ray.elevation - .07f) / (strong ? .34f : .45f), 0.f, 1.f);
       const float rangeGain =
           std::clamp((40.f - ray.distance) / 20.f, 0.f, 1.f);
-      target = (authored ? .28f : .68f) * up * up * (3 - 2 * up) * rangeGain;
+      if (isSh) {
+        const float nearFade = std::clamp((ray.distance - .8f) / 1.0f, 0.f, 1.f);
+        // Keep ear-level pre-fader impacts/physics balanced with vanilla (0.30) while elevated cues stay crisp (0.58)
+        const float up = std::clamp((ray.elevation - .07f) / .35f, 0.f, 1.f);
+        const float base = 0.30f + 0.28f * up * up * (3 - 2 * up);
+        target = base * nearFade * nearFade * (3 - 2 * nearFade) * rangeGain;
+      } else {
+        const float up = std::clamp((ray.elevation - .07f) / (strong ? .34f : .45f), 0.f, 1.f);
+        target = (authored ? .28f : .68f) * up * up * (3 - 2 * up) * rangeGain;
+      }
       if (target > 0)
         last = ray;
     }
@@ -113,6 +183,9 @@ struct Redirect {
     // level.
     float gain = strong ? .48f / (1 + .065f * last.distance)
                         : .29f / (1 + .09f * last.distance);
+    if (stats.steamHrtf.load() && last.elevation <= .07f) {
+      gain = .26f / (1 + .095f * last.distance);
+    }
     // A new effect has no previous routing state. Preserve its attack, but
     // continue smoothing movement between successive blocks of the same sound.
     if (onset && target > 0) {
@@ -131,9 +204,12 @@ struct Redirect {
       float sent = std::isfinite(sample) ? sample * mix : 0;
       p.samples[i] = std::clamp(sent * level, -.25f, .25f);
       peak = std::max(peak, std::abs(p.samples[i]));
-      pcm[i] -= sent;
-      if (right)
-        right[i] -= sent;
+      const bool pullDry = !stats.steamHrtf.load() || (last.elevation > .07f);
+      if (pullDry) {
+        pcm[i] -= sent;
+        if (right)
+          right[i] -= sent;
+      }
     }
     q.head.store(w + 1, std::memory_order_release);
     ++stats.routed;

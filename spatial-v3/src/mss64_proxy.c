@@ -172,13 +172,34 @@ static void load_config(void)
     GetPrivateProfileStringA("Output", "SpeakerLayout", "game", buf, sizeof(buf), g_ini);
     cfg.speaker_layout          = parse_layout(buf);
     cfg.output_rate             = ini_int  ("Output", "OutputRate", 0);
-    GetPrivateProfileStringA("Output", "OutputMode", "Auto", buf, sizeof(buf), g_ini);
-    if (!_stricmp(buf, "Headphones") || !_stricmp(buf, "Headphone") || !strcmp(buf, "2"))
-        atmos_set_output_mode(ATMOS_MODE_HEADPHONES);
-    else if (!_stricmp(buf, "HomeTheater") || !_stricmp(buf, "Speakers") || !strcmp(buf, "1"))
-        atmos_set_output_mode(ATMOS_MODE_HOME_THEATER);
-    else
-        atmos_set_output_mode(ATMOS_MODE_AUTO);
+    /* Build path to shared MCC\Binaries\Win64\MCCSpatialAudio.ini next to halo2\ */
+    {
+        char mcc_ini[MAX_PATH] = {0};
+        char sofa[MAX_PATH] = {0};
+        strncpy(mcc_ini, g_ini, sizeof(mcc_ini) - 1);
+        { char *sl = strrchr(mcc_ini, '\\'); if (sl) *sl = 0; }
+        strncat(mcc_ini, "\\..\\MCC\\Binaries\\Win64\\MCCSpatialAudio.ini", sizeof(mcc_ini) - strlen(mcc_ini) - 1);
+
+        GetPrivateProfileStringA("Output", "OutputMode", "Auto", buf, sizeof(buf), g_ini);
+        if (!buf[0] || !_stricmp(buf, "Auto") || !strcmp(buf, "0")) {
+            char shared_mode[64] = {0};
+            GetPrivateProfileStringA("Audio", "OutputMode", "Auto", shared_mode, sizeof(shared_mode), mcc_ini);
+            if (shared_mode[0]) strncpy(buf, shared_mode, sizeof(buf) - 1);
+        }
+        if (!_stricmp(buf, "SteamHRTF") || !_stricmp(buf, "SteamAudio") || !_stricmp(buf, "Steam") || !_stricmp(buf, "HRTF") || !strcmp(buf, "3"))
+            atmos_set_output_mode(ATMOS_MODE_STEAM_HRTF);
+        else if (!_stricmp(buf, "Headphones") || !_stricmp(buf, "Headphone") || !strcmp(buf, "2"))
+            atmos_set_output_mode(ATMOS_MODE_HEADPHONES);
+        else if (!_stricmp(buf, "HomeTheater") || !_stricmp(buf, "Speakers") || !strcmp(buf, "1"))
+            atmos_set_output_mode(ATMOS_MODE_HOME_THEATER);
+        else
+            atmos_set_output_mode(ATMOS_MODE_AUTO);
+
+        GetPrivateProfileStringA("Output", "SteamHRTFSofa", "", sofa, sizeof(sofa), g_ini);
+        if (!sofa[0])
+            GetPrivateProfileStringA("Audio", "SteamHRTFSofa", "", sofa, sizeof(sofa), mcc_ini);
+        atmos_set_sofa_path(sofa);
+    }
     cfg.spatial_atmos           = ini_int  ("Output", "SpatialAtmos", 1);
     cfg.height_gain             = ini_float("Output", "HeightGain", 0.85f);
     if (cfg.spatial_atmos && cfg.output_rate == 0) cfg.output_rate = 48000; /* Dolby Atmos requires 48 kHz */
@@ -1078,6 +1099,7 @@ typedef struct {
     float dist;
     DWORD tick;
     int   valid;
+    MccRayVoiceParams ray_params;
 } Calc3dHist;
 
 typedef struct {
@@ -1087,14 +1109,17 @@ typedef struct {
     volatile float vol;
     volatile DWORD last_ms;
     volatile DWORD start_ms, binding_ms;
+    volatile DWORD last_ray_ms;
     volatile int   protect_center;
     int            tap_attached;
+    MccRayVoiceParams ray_params;
 } H2AtmosSlot;
 
 #define H2_HIST_N ATMOS_POSITIONAL_VOICES
 static Calc3dHist  g_3d_hist[H2_HIST_N];
 static volatile LONG g_3d_hist_wr;
 static H2AtmosSlot g_h2_slots[ATMOS_MAX_VOICES];
+static MccRayVoiceDsp g_h2_ray_dsp[ATMOS_MAX_VOICES];
 static SINTa       g_tap_prov;
 
 static void h2_update_slot_vol(HSAMPLE s, float vol)
@@ -1115,6 +1140,8 @@ static void atmos_tap_reset(void)
         g_h2_slots[i].active = 0;
         g_h2_slots[i].sample = NULL;
         g_h2_slots[i].tap_attached = 0;
+        memset(&g_h2_slots[i].ray_params, 0, sizeof g_h2_slots[i].ray_params);
+        mcc_ray_dsp_reset(&g_h2_ray_dsp[i]);
         atmos_reset_obj(i);
     }
     memset(g_3d_hist, 0, sizeof g_3d_hist);
@@ -1253,8 +1280,14 @@ static void AtmosTap_sample_process(void *state_ptr, const short *src, short *ds
     float cut = !g_h2_slots[slot].protect_center && lift > 0 && tgt > 0 && atmos_overhead_live(slot) ? 0.35f + 0.35f * lift : 0.0f;
     if (cut == 0) st->bed_cut = 0;
     float cg = st->cur_gain;
+    float raw_f[512];
+    float rbuf[512];
     float tmp[512];
     S32 off = 0;
+    DWORD now_tap = GetTickCount();
+    int do_ray = (slot < ATMOS_POSITIONAL_VOICES && !g_h2_slots[slot].protect_center);
+    int ray_live = (do_ray && g_h2_slots[slot].ray_params.valid && (now_tap - g_h2_slots[slot].last_ray_ms < 250));
+    int want_refl = (ray_live && live_vol >= 0.05f && g_h2_slots[slot].ray_params.ceiling_refl_gain > 0.02f);
 
     if (live_vol > 0.01f && InterlockedIncrement(&g_tap_proc_logs) <= 8) {
         logf_raw("[ATMOS_TAP] slot=%d s=%p n=%d live_vol=%.3f pos=(%.2f,%.2f,%.2f)",
@@ -1266,13 +1299,41 @@ static void AtmosTap_sample_process(void *state_ptr, const short *src, short *ds
         S32 k;
         if (blk > 512) blk = 512;
         for (k = 0; k < blk; k++) {
+            raw_f[k] = (float)src[off + k] * (1.0f / 32768.0f);
+        }
+        if (do_ray) {
+            if (ray_live) {
+                int got_r = mcc_ray_dsp_process(&g_h2_ray_dsp[slot], raw_f, (int)blk, 1, 48000,
+                                                &g_h2_slots[slot].ray_params, want_refl ? rbuf : NULL);
+                if (want_refl && got_r) {
+                    float rscale = live_vol * dsb_v * 0.22f;
+                    for (k = 0; k < blk; k++) {
+                        float rv = rbuf[k] * rscale;
+                        if (rv > 0.30f || rv < -0.30f) rv = 0.30f * tanhf(rv / 0.30f);
+                        rbuf[k] = rv;
+                    }
+                    atmos_push_ray_refl(rbuf, (unsigned)blk, sx, sz);
+                }
+            } else {
+                MccRayVoiceParams neutral;
+                memset(&neutral, 0, sizeof neutral);
+                neutral.eq_low = neutral.eq_mid = neutral.eq_high = 1.0f;
+                mcc_ray_dsp_process(&g_h2_ray_dsp[slot], raw_f, (int)blk, 1, 48000, &neutral, NULL);
+            }
+        }
+        for (k = 0; k < blk; k++) {
             cg += (tgt - cg) * (tgt > cg ? 0.04f : 0.004f);
-            float v = (float)src[off + k] * (1.0f / 32768.0f) * cg;
+            float v = raw_f[k] * cg;
             if (v > 0.95f || v < -0.95f) v = tanhf(v);
             tmp[k] = v;
             if (cut > 0) {
                 st->bed_cut += (cut - st->bed_cut) * 0.0015f;
-                dst[off+k] = (short)(src[off+k] * (1.0f - st->bed_cut));
+            }
+            if (do_ray || cut > 0) {
+                float ds = raw_f[k] * (1.0f - st->bed_cut) * 32767.0f;
+                if (ds > 32767.0f) ds = 32767.0f;
+                else if (ds < -32768.0f) ds = -32768.0f;
+                dst[off + k] = (short)ds;
             }
         }
         atmos_push_obj(slot, tmp, (unsigned)blk, 1, sx, sy, sz, 1);
@@ -1381,6 +1442,8 @@ S32 Hook_AIL_calculate_3D_channel_levels(
             if (rl > 1e-5f) { rix /= rl; riy /= rl; riz /= rl; } else { rix = 0.0f; riy = 0.0f; riz = -1.0f; }
 
             /* Project onto Windows Spatial Audio basis (+X right, +Y up, -Z front) */
+            MccRayVoiceParams rp;
+            memset(&rp, 0, sizeof rp);
             if (g_ray.set_listener && g_ray.update_voice) {
                 float wpos[3], wfwd[3], wup[3], wright[3];
                 if (h2_read_world_camera(wpos, wfwd, wup, wright)) {
@@ -1398,18 +1461,10 @@ S32 Hook_AIL_calculate_3D_channel_levels(
                                     (uint64_t)(uint32_t)(int)(ez * 2.0f) ^ 0x48320001ULL;
                     g_ray.set_listener(MCC_GAME_HALO2, wpos[0], wpos[1], wpos[2],
                                        wfwd[0], wfwd[1], wfwd[2], wup[0], wup[1], wup[2]);
-                    MccRayVoiceParams rp;
-                    /* Protect Center-channel dialogue (levels[2]) and near-player voices from ever cutting out */
-                    if (dist >= 1.5f && levels[2] < 0.18f &&
-                        g_ray.update_voice(vkey, MCC_GAME_HALO2, ex, ey, ez, &rp) && rp.valid) {
-                        float occ_scale = 0.25f * rp.eq_low + 0.50f * rp.eq_mid + 0.25f * rp.eq_high;
-                        if (occ_scale < 0.58f) occ_scale = 0.58f;
-                        if (occ_scale < 0.995f) {
-                            for (int ci = 0; ci < 8; ci++) {
-                                if (ci == 2) continue; /* never attenuate Center dialogue channel */
-                                levels[ci] *= occ_scale;
-                            }
-                        }
+                    /* Allow near-player FP gunshots (>= 0.05m) so they get raytraced overhead reflections while
+                       staying 100% unoccluded (< 2.5m guard in mcc_ray_audio.cpp). Center dialogue stays protected. */
+                    if (dist >= 0.05f && levels[2] < 0.18f) {
+                        g_ray.update_voice(vkey, MCC_GAME_HALO2, ex, ey, ez, &rp);
                     }
                 }
             }
@@ -1476,6 +1531,7 @@ S32 Hook_AIL_calculate_3D_channel_levels(
                 for (k = 0; k < 8; k++) h->sig[k] = levels[k] * inv;
                 h->sx = sx; h->sy = sy; h->sz = sz;
                 h->dist = dist;
+                h->ray_params = rp;
                 h->tick = GetTickCount();
                 h->valid = 1;
             }
@@ -1596,12 +1652,21 @@ void Hook_AIL_set_sample_channel_levels(HSAMPLE s, const S32 *src, const S32 *ds
                         g_h2_slots[slot].sample = s;
                         g_h2_slots[slot].tap_attached = 0;
                         g_h2_slots[slot].start_ms = now;
+                        memset(&g_h2_slots[slot].ray_params, 0, sizeof g_h2_slots[slot].ray_params);
+                        mcc_ray_dsp_reset(&g_h2_ray_dsp[slot]);
                         atmos_reset_obj(slot);
                     }
                     if (!g_h2_slots[slot].tap_attached) {
-                        /* Leave the game's existing effects and non-elevated voices alone. */
+                        /* Leave the game's existing effects and already-playing short bursts (like the
+                           first grenade throw) alone so Miles never resets their filter chain mid-sound! */
+                        ORIG(U32, AIL_sample_status, (HSAMPLE));
                         SINTa provider = o_AIL_sample_processor(s, 8);
                         if (!provider) {
+                            if (o_AIL_sample_status && o_AIL_sample_status(s) == 4 /* SMP_PLAYING */) {
+                                g_h2_slots[slot].active = 0;
+                                o_AIL_set_sample_channel_levels(s, src, dst, lv, n);
+                                return;
+                            }
                             o_AIL_set_sample_processor(s, 8, g_tap_prov);
                             provider = o_AIL_sample_processor(s, 8);
                         }
@@ -1620,6 +1685,10 @@ void Hook_AIL_set_sample_channel_levels(HSAMPLE s, const S32 *src, const S32 *ds
                     g_h2_slots[slot].sz = h->sz;
                     g_h2_slots[slot].vol = sv;
                     g_h2_slots[slot].last_ms = now;
+                    if (!use_center && h->ray_params.valid) {
+                        g_h2_slots[slot].ray_params = h->ray_params;
+                        g_h2_slots[slot].last_ray_ms = now;
+                    }
                     g_h2_slots[slot].active = 1;
 
                     if (!use_center && InterlockedIncrement(elevated ? &g_obj_bind_logs : &g_flat_logs) <= 15) {

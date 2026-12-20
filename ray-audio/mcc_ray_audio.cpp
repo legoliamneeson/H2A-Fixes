@@ -29,6 +29,7 @@
 #include <phonon.h>
 #include "mcc_ray_audio.h"
 #include "mcc_mram.h"
+#include "wasapi_steam_hrtf.h"
 
 namespace {
 
@@ -904,6 +905,7 @@ MCC_RAY_API int __cdecl mcc_ray_init(int game_id, const wchar_t *ini_path) {
 
     if (!init_steam_audio_context()) return 0;
     install_map_hook();
+    wasapi_sh::install(g_dll_dir, logf);
 
     if (game_id != MCC_GAME_UNKNOWN) g_lis_game.store(game_id, std::memory_order_relaxed);
     g_stop_worker.store(0, std::memory_order_release);
@@ -1038,6 +1040,18 @@ MCC_RAY_API void __cdecl mcc_ray_remove_voice(uint64_t voice_key) {
 MCC_RAY_API int __cdecl mcc_ray_is_active(void) {
     return (g_initialized.load(std::memory_order_acquire) &&
             g_scene_ready.load(std::memory_order_acquire)) ? 1 : 0;
+}
+
+MCC_RAY_API int __cdecl mcc_ray_hrtf_active(void) {
+    return wasapi_sh::is_active();
+}
+
+MCC_RAY_API void __cdecl mcc_ray_hrtf_mix_lr(const float *interleaved_lr, int frames) {
+    wasapi_sh::mix_lr(interleaved_lr, frames);
+}
+
+MCC_RAY_API void __cdecl mcc_ray_hrtf_mix_top_refl(const float *mono, int frames, float sx, float sz) {
+    wasapi_sh::mix_top_refl(mono, frames, sx, sz);
 }
 
 } // extern "C"

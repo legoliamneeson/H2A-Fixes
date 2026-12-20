@@ -243,10 +243,31 @@ struct VoiceEntry {
   volatile float wet_mix;
   volatile DWORD last_elev_ms;
   volatile DWORD last_ray_ms;
+  volatile float hrtf_px, hrtf_py, hrtf_pz, hrtf_vol;
+  volatile DWORD last_hrtf_ms;
   volatile uint32_t reset_seq;
   MccRayVoiceParams ray_params;
 };
 static VoiceEntry *find_tracked_voice(void *v);
+
+static SteamHrtfEngine g_inline_sh{};
+static volatile LONG g_inline_sh_state = 0;
+
+static bool ensure_inline_sh() {
+  LONG st = g_inline_sh_state;
+  if (st != 0) return st == 1;
+  wchar_t dir[MAX_PATH]{};
+  char sofa[MAX_PATH]{};
+  ce_atmos::get_ini_dir(dir, MAX_PATH);
+  ce_atmos::load_output_mode_ini(sofa, sizeof(sofa));
+  if (steam_hrtf_init(&g_inline_sh, dir, 48000, sofa)) {
+    g_inline_sh_state = 1;
+    logf("[ok] [InlineSteamHRTF] Halo 3/ODST/Reach synchronous per-source MIT KEMAR HRTF ready!");
+    return true;
+  }
+  g_inline_sh_state = -1;
+  return false;
+}
 
 class HaloTapXAPO final : public IXAPO {
 public:
@@ -258,7 +279,16 @@ public:
   double resamp_pos = 0.0;
   uint32_t seen_reset_seq = 0;
   MccRayVoiceDsp ray_dsp{};
+  SteamHrtfVoice sh_v{};
+  int sh_init = 0;
   std::atomic<ULONG> refs{1};
+
+  ~HaloTapXAPO() {
+    if (sh_init && g_inline_sh_state == 1) {
+      steam_hrtf_voice_destroy(&g_inline_sh, &sh_v);
+      sh_init = 0;
+    }
+  }
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
     if (!ppv) return E_POINTER;
@@ -375,6 +405,7 @@ public:
         cur_gain = 0.0f;
         resamp_pos = 0.0;
         mcc_ray_dsp_reset(&ray_dsp);
+        if (sh_init && g_inline_sh_state == 1) steam_hrtf_voice_reset(&g_inline_sh, &sh_v);
       }
       // If voice hasn't been matched to an active 3D X3DAudio source in 150ms (e.g. recycled for 2D music/UI),
       // immediately bypass and smoothly restore ray_dsp to neutral (1.0, 1.0, 1.0) so music NEVER fades!
@@ -400,11 +431,49 @@ public:
               if (rv > 0.30f || rv < -0.30f) rv = 0.30f * tanhf(rv / 0.30f);
               rbuf[k] = rv;
             }
-            g_renderer.push_top_overflow(rbuf, rblk, ve_ray->sx, ve_ray->sz);
+            if (g_ray.hrtf_active && g_ray.hrtf_active() && g_ray.hrtf_mix_top_refl) {
+              g_ray.hrtf_mix_top_refl(rbuf, (int)rblk, ve_ray->sx, ve_ray->sz);
+            } else {
+              g_renderer.push_top_overflow(rbuf, rblk, ve_ray->sx, ve_ray->sz);
+            }
           }
           roff += rblk;
         }
       }
+    }
+
+    // Synchronous inline per-source Steam Audio Binaural HRTF (0 ms latency, 0 cutouts, unlimited voices!)
+    if (g_ray.hrtf_active && g_ray.hrtf_active() && g_ray.hrtf_mix_lr) {
+      if (ve_ray && sample_rate == 48000 && (GetTickCount() - ve_ray->last_hrtf_ms < 250) &&
+          ve_ray->hrtf_vol >= 0.015f && ensure_inline_sh()) {
+        if (!sh_init) {
+          if (steam_hrtf_voice_init(&g_inline_sh, &sh_v)) sh_init = 1;
+        }
+        if (sh_init) {
+          InterlockedIncrement(&g_tap_cnt);
+          float px = ve_ray->hrtf_px, py = ve_ray->hrtf_py, pz = ve_ray->hrtf_pz;
+          float gain = clampf(ve_ray->hrtf_vol * 0.95f, 0.0f, 0.95f);
+          float inv_ch = 1.0f / (float)ch;
+          float mono_b[512];
+          float lr_b[512 * 2];
+          UINT32 off = 0;
+          while (off < frames) {
+            UINT32 blk = frames - off;
+            if (blk > 512) blk = 512;
+            for (UINT32 k = 0; k < blk; ++k) {
+              float m = 0.0f;
+              float *s = buf + (size_t)(off + k) * (size_t)ch;
+              for (UINT32 c = 0; c < ch; ++c) { m += s[c]; s[c] = 0.0f; }
+              mono_b[k] = m * inv_ch;
+            }
+            steam_hrtf_voice_process(&g_inline_sh, &sh_v, mono_b, lr_b, (int)blk,
+                                     px, py, pz, 1.0f, gain, 0);
+            g_ray.hrtf_mix_lr(lr_b, (int)blk);
+            off += blk;
+          }
+        }
+      }
+      return;
     }
 
     bool use_top_bed = false;
@@ -426,7 +495,7 @@ public:
       if (cur_dry < 0.999f) {
         float cd = cur_dry;
         for (UINT32 f = 0; f < frames; ++f) {
-          cd += (1.0f - cd) * 0.02f;
+          cd += (1.0f - cd) * 0.06f;
           for (UINT32 c = 0; c < ch; ++c) buf[f * ch + c] *= cd;
         }
         cur_dry = cd;
@@ -435,11 +504,13 @@ public:
     }
 
     InterlockedIncrement(&g_tap_cnt);
+    bool is_sh = (g_renderer.output_mode == ce_atmos::MODE_STEAM_HRTF);
     float eb = clampf((sy - 0.25f) / 0.75f, 0.0f, 1.0f);
-    float tgt = vol * wmix * (1.05f + 0.45f * eb);
-    if (tgt > 0.78f) tgt = 0.78f;
+    float tgt = vol * wmix * (is_sh ? 0.58f : (1.05f + 0.45f * eb));
+    if (tgt > (is_sh ? 0.55f : 0.78f)) tgt = is_sh ? 0.55f : 0.78f;
     bool ready_for_pull = use_top_bed || g_renderer.is_primed(slot);
-    float dry_pull = use_top_bed ? 0.30f : 0.55f;
+    // In SteamHRTF mode, NEVER mute ear-level dry (zero cutouts!), only pull elevated voices (sy > 0.08)
+    float dry_pull = use_top_bed ? 0.30f : ((is_sh && sy <= 0.08f) ? 0.0f : 0.55f);
     float tgt_dry = ready_for_pull ? (1.0f - wmix * dry_pull) : 1.0f;
 
     float cg = cur_gain;
@@ -646,7 +717,7 @@ static HRESULT STDMETHODCALLTYPE hk_set_matrix(void *self, void *dest, uint32_t 
           int best = -1;
           // Strict 0.985 dot threshold prevents 2D music/UI/ambient stereo matrices from EVER falsely
           // matching a 3D X3DAudio entry (fixes music/sound fading to 0 and random cutouts!)
-          float best_dot = 0.985f;
+          float best_dot = 0.94f;
           for (int k = 0; k < tl_cnt; ++k) {
             if (!tl_batch[k].valid) continue;
             float dot = m4[0]*tl_batch[k].sig4[0] + m4[1]*tl_batch[k].sig4[1] +
@@ -669,15 +740,34 @@ static HRESULT STDMETHODCALLTYPE hk_set_matrix(void *self, void *dest, uint32_t 
             float vv = ve->voice_vol;
             float real_vol = (vv > 0.0005f) ? clampf(sqrtf(vv) * mat_norm * 0.85f, 0.0f, 1.0f) : 0.0f;
 
-            // Strict 3D match (best_dot > 0.992) and finite gameplay range (1.5..80 Blam units)
-            // so 2D music, UI, and skybox ambient loops (dist=1976) are NEVER falsely occluded!
+            // Strict 3D match (best_dot > 0.992) and finite gameplay range (0.05..80 m):
+            // Near-player FP gunshots (<2.5m) stay 100% unoccluded inside MCCRayAudio while
+            // still generating real raytraced overhead ceiling reflections in corridors/caves!
             ve->sx = b.sx; ve->sz = b.sz;
             ve->vol = real_vol;
-            if (g_ray.update_voice && best_dot > 0.992f && dist >= 1.5f && dist <= 80.0f && real_vol >= 0.03f) {
+            if (g_ray.update_voice && best_dot > 0.992f && dist >= 0.05f && dist <= 80.0f && real_vol >= 0.03f) {
               ve->last_ray_ms = GetTickCount();
               g_ray.update_voice((uint64_t)(uintptr_t)self, g_ray_game_id, b.ex, b.ey, b.ez, &ve->ray_params);
             } else {
               ve->ray_params.valid = 0;
+            }
+
+            // Synchronous inline per-source SteamHRTF: route ALL 3D voices (every elevation: front/back/below/above)
+            // directly in HaloTapXAPO without touching the 64-slot pool or second WASAPI stream!
+            if (g_ray.hrtf_active && g_ray.hrtf_active()) {
+              if (dist > 1.8f && dist < 150.0f && real_vol >= 0.02f) {
+                float blen = sqrtf(b.sx*b.sx + b.sy*b.sy + b.sz*b.sz);
+                if (blen > 1e-5f) {
+                  ve->hrtf_px = b.sx / blen;
+                  ve->hrtf_py = b.sy / blen;
+                  ve->hrtf_pz = b.sz / blen;
+                }
+                ve->hrtf_vol = real_vol;
+                ve->last_hrtf_ms = GetTickCount();
+              } else {
+                ve->last_hrtf_ms = 0;
+              }
+              return o_set_matrix(self, dest, srcCh, dstCh, mat, op);
             }
 
             int existing = -1;
@@ -687,12 +777,17 @@ static HRESULT STDMETHODCALLTYPE hk_set_matrix(void *self, void *dest, uint32_t 
               if (g_slots[i].voice == self && g_slots[i].active) { existing = i; break; }
             }
 
-            // Every genuine elevated gameplay voice (dist 1.8..150 m — protects FP grenade throws/weapons < 1.8m!)
-            // gets crisp overhead rendering:
-            if (dist > 1.8f && dist < 150.0f && real_vol >= 0.02f &&
-                ((existing < 0 && !ve->elev_active && py > 0.08f) || ((existing >= 0 || ve->elev_active) && py > 0.02f))) {
-              float wt = clampf((py - 0.04f) / 0.38f, 0.0f, 1.0f);
-              float wet_mix = wt * wt * (3.0f - 2.0f * wt);
+            // In SteamHRTF mode, route ALL 3D voices at every elevation on top of the 7.1 Virtual Surround bed
+            // (identical to Halo 2: zero ear-level dry muting = zero cutouts, pinpoint 360 MIT KEMAR HRTF!).
+            bool is_sh = (g_renderer.output_mode == ce_atmos::MODE_STEAM_HRTF);
+            bool elev_ok = is_sh ||
+                ((existing < 0 && !ve->elev_active && py > 0.08f) || ((existing >= 0 || ve->elev_active) && py > 0.02f));
+            if (dist > 1.8f && dist < 150.0f && real_vol >= 0.02f && elev_ok) {
+              float wet_mix = 1.0f;
+              if (!is_sh) {
+                float wt = clampf((py - 0.04f) / 0.38f, 0.0f, 1.0f);
+                wet_mix = wt * wt * (3.0f - 2.0f * wt);
+              }
               DWORD now = GetTickCount();
 
               ve->sx = b.sx; ve->sy = b.sy; ve->sz = b.sz;
@@ -714,7 +809,7 @@ static HRESULT STDMETHODCALLTYPE hk_set_matrix(void *self, void *dest, uint32_t 
                 EnterCriticalSection(&g_slot_cs);
                 int slot = -1;
                 for (int i = 0; i < maxd; ++i) {
-                  if (!g_slots[i].active || (now - g_slots[i].last_ms > 250)) {
+                  if (!g_slots[i].active || (now - g_slots[i].last_ms > 500)) {
                     slot = i;
                     break;
                   }
@@ -742,7 +837,7 @@ static HRESULT STDMETHODCALLTYPE hk_set_matrix(void *self, void *dest, uint32_t 
                 LeaveCriticalSection(&g_slot_cs);
               }
             } else {
-              if (++ve->miss_cnt >= 8) {
+              if (++ve->miss_cnt >= 24) {
                 ve->elev_active = 0;
                 if (existing >= 0) g_slots[existing].active = 0;
               }
@@ -767,6 +862,7 @@ static void reset_recycled_voice(void *self) {
     ve->miss_cnt = 0;
     ve->ray_params.valid = 0;
     ve->last_ray_ms = 0;
+    ve->last_hrtf_ms = 0;
     ve->reset_seq++;
   }
   for (int i = 0; i < ce_atmos::MAX_DYN; ++i) {

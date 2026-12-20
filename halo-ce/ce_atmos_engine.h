@@ -13,6 +13,7 @@
 #include <spatialaudioclient.h>
 #include <cmath>
 #include <cstring>
+#include "../ray-audio/steam_hrtf.h"
 
 namespace ce_atmos {
 
@@ -23,21 +24,39 @@ static constexpr int RING_MASK = RING_FRAMES - 1;
 enum OutputMode {
   MODE_AUTO = 0,
   MODE_HOME_THEATER = 1,
-  MODE_HEADPHONES = 2
+  MODE_HEADPHONES = 2,
+  MODE_STEAM_HRTF = 3
 };
 
-inline int load_output_mode_ini() {
+inline void get_ini_dir(wchar_t *out_dir, size_t cap) {
+  out_dir[0] = L'\0';
   HMODULE self = nullptr;
   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                          reinterpret_cast<LPCWSTR>(&load_output_mode_ini), &self) || !self)
-    return MODE_AUTO;
-  wchar_t path[MAX_PATH]{};
-  GetModuleFileNameW(self, path, MAX_PATH);
-  wchar_t *slash = wcsrchr(path, L'\\');
+                          reinterpret_cast<LPCWSTR>(&get_ini_dir), &self) || !self)
+    return;
+  GetModuleFileNameW(self, out_dir, (DWORD)cap);
+  wchar_t *slash = wcsrchr(out_dir, L'\\');
   if (slash) *(slash + 1) = L'\0';
+}
+
+inline int load_output_mode_ini(char *sofa_out = nullptr, size_t sofa_cap = 0) {
+  wchar_t path[MAX_PATH]{};
+  get_ini_dir(path, MAX_PATH);
+  if (!path[0]) return MODE_AUTO;
   wcscat_s(path, L"MCCSpatialAudio.ini");
+  if (sofa_out && sofa_cap > 0) {
+    sofa_out[0] = '\0';
+    wchar_t wsofa[MAX_PATH]{};
+    GetPrivateProfileStringW(L"Audio", L"SteamHRTFSofa", L"", wsofa, MAX_PATH, path);
+    if (wsofa[0]) {
+      WideCharToMultiByte(CP_UTF8, 0, wsofa, -1, sofa_out, (int)sofa_cap, nullptr, nullptr);
+    }
+  }
   wchar_t buf[64]{};
   GetPrivateProfileStringW(L"Audio", L"OutputMode", L"Auto", buf, 64, path);
+  if (_wcsicmp(buf, L"SteamHRTF") == 0 || _wcsicmp(buf, L"SteamAudio") == 0 ||
+      _wcsicmp(buf, L"Steam") == 0 || _wcsicmp(buf, L"HRTF") == 0 || wcscmp(buf, L"3") == 0)
+    return MODE_STEAM_HRTF;
   if (_wcsicmp(buf, L"Headphones") == 0 || _wcsicmp(buf, L"Headphone") == 0 || wcscmp(buf, L"2") == 0)
     return MODE_HEADPHONES;
   if (_wcsicmp(buf, L"HomeTheater") == 0 || _wcsicmp(buf, L"Speakers") == 0 || wcscmp(buf, L"1") == 0)
@@ -49,6 +68,8 @@ static const GUID kCLSID_MMDeviceEnumerator = {0xBCDE0395,0xE52F,0x467C,{0x8E,0x
 static const GUID kIID_IMMDeviceEnumerator  = {0xA95664D2,0x9614,0x4F35,{0xA7,0x46,0xDE,0x8D,0xB6,0x36,0x17,0xE6}};
 static const GUID kIID_ISpatialAudioClient  = {0xBBF8E066,0xAAAA,0x49BE,{0x9A,0x4D,0xFD,0x2A,0x85,0x8E,0xA2,0x7F}};
 static const GUID kIID_ISpatialAudioObjectRenderStream = {0xBAB5F473,0xB423,0x477B,{0x85,0xF5,0xB5,0xA3,0x32,0xA0,0x41,0x53}};
+static const GUID kIID_IAudioClient         = {0x1CB9AD4C,0xDBFA,0x4C32,{0xB1,0x78,0xC2,0xF5,0x68,0xA7,0x03,0xB2}};
+static const GUID kIID_IAudioRenderClient   = {0xF294ACFC,0x3146,0x4483,{0xA7,0xBF,0xAD,0xDC,0xA7,0xC2,0x60,0xE2}};
 
 struct ObjBuf {
   float ring[RING_FRAMES];
@@ -224,10 +245,19 @@ private:
     PROPVARIANT pv{};
 
     bool logged_avail = false;
+    char sofa_path[MAX_PATH]{};
+    output_mode = load_output_mode_ini(sofa_path, sizeof(sofa_path));
+
     hr = CoCreateInstance(kCLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL, kIID_IMMDeviceEnumerator, (void **)&enm);
     if (FAILED(hr) || !enm) goto fail;
     hr = enm->GetDefaultAudioEndpoint(eRender, eConsole, &dev);
     if (FAILED(hr) || !dev) goto fail;
+
+    if (output_mode == MODE_STEAM_HRTF) {
+      run_steam_hrtf(dev, sofa_path);
+      goto fail;
+    }
+
     hr = dev->Activate(kIID_ISpatialAudioClient, CLSCTX_INPROC_SERVER, nullptr, (void **)&sac);
     if (FAILED(hr) || !sac) goto fail;
     hr = sac->GetMaxDynamicObjectCount(&md);
@@ -241,7 +271,6 @@ private:
     // 1) Keeps Windows Dolby Atmos MAT locked ON 100% of the time (zero soundbar popups)
     // 2) Renders overflow elevated voices smoothly with zero slot-stealing cutoffs!
     sac->GetNativeStaticObjectTypeMask(&native_mask);
-    output_mode = load_output_mode_ini();
     {
       bool detected_hp = (md >= 64) || ((static_cast<unsigned>(native_mask) & 0x3c000u) != 0);
       is_headphones = (output_mode == MODE_HEADPHONES) || (output_mode == MODE_AUTO && detected_hp);
@@ -445,6 +474,217 @@ private:
     if (enm) enm->Release();
     CoUninitialize();
     return 0;
+  }
+
+  void run_steam_hrtf(IMMDevice *dev, const char *sofa_path) {
+    static constexpr int SH_MAX_DYN = 96;
+    wchar_t dll_dir[MAX_PATH]{};
+    get_ini_dir(dll_dir, MAX_PATH);
+    SteamHrtfEngine sh{};
+    if (!steam_hrtf_init(&sh, dll_dir, 48000, sofa_path)) {
+      if (log) log("[SteamHRTF] Failed to load phonon.dll from %S", dll_dir);
+      return;
+    }
+    IAudioClient *ac = nullptr;
+    IAudioRenderClient *rc = nullptr;
+    HANDLE ev = nullptr;
+    UINT32 buf_frames = 0;
+    SteamHrtfVoice *voices = new SteamHrtfVoice[SH_MAX_DYN]{};
+    SteamHrtfVoice top_v[4]{};
+    int dyn_live[SH_MAX_DYN]{};
+    int dyn_idle[SH_MAX_DYN]{};
+    bool ok_voices = true;
+    for (int i = 0; i < SH_MAX_DYN; ++i) {
+      if (!steam_hrtf_voice_init(&sh, &voices[i])) { ok_voices = false; break; }
+    }
+    for (int k = 0; k < 4 && ok_voices; ++k) {
+      if (!steam_hrtf_voice_init(&sh, &top_v[k])) ok_voices = false;
+    }
+
+    WAVEFORMATEXTENSIBLE wfxe{};
+    wfxe.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+    wfxe.Format.nChannels = 2;
+    wfxe.Format.nSamplesPerSec = 48000;
+    wfxe.Format.wBitsPerSample = 32;
+    wfxe.Format.nBlockAlign = 8;
+    wfxe.Format.nAvgBytesPerSec = 48000 * 8;
+    wfxe.Format.cbSize = 22;
+    wfxe.Samples.wValidBitsPerSample = 32;
+    wfxe.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+    static const GUID kSubFloat = {0x00000003,0x0000,0x0010,{0x80,0x00,0x00,0xAA,0x00,0x38,0x9B,0x71}};
+    wfxe.SubFormat = kSubFloat;
+
+    HRESULT hr = dev->Activate(kIID_IAudioClient, CLSCTX_INPROC_SERVER, nullptr, (void **)&ac);
+    if (!ok_voices || FAILED(hr) || !ac) goto cleanup;
+    ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!ev) goto cleanup;
+    hr = ac->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                        200000, 0, &wfxe.Format, nullptr);
+    if (FAILED(hr)) {
+      if (log) log("[SteamHRTF] IAudioClient::Initialize failed 0x%08lx", (unsigned long)hr);
+      goto cleanup;
+    }
+    hr = ac->SetEventHandle(ev);
+    if (FAILED(hr)) goto cleanup;
+    hr = ac->GetBufferSize(&buf_frames);
+    if (FAILED(hr) || buf_frames == 0) goto cleanup;
+    hr = ac->GetService(kIID_IAudioRenderClient, (void **)&rc);
+    if (FAILED(hr) || !rc) goto cleanup;
+    hr = ac->Start();
+    if (FAILED(hr)) goto cleanup;
+
+    is_headphones = 1;
+    max_dyn = SH_MAX_DYN;
+    active = 1;
+    if (log) log("[ok] [SteamHRTF] Valve Steam Audio 3D Binaural HRTF Active! hrtf=%s maxDynObjects=%d rate=48000 Hz",
+                 sh.using_sofa ? sofa_path : "MIT KEMAR (built-in)", SH_MAX_DYN);
+    if (init_ev) SetEvent(init_ev);
+
+    {
+      // 4 virtual overhead speaker directions (+X right, +Y up, -Z front) for raytraced ceiling reflections
+      const float top_dir[4][3] = {
+        {-0.55f, 0.72f, -0.42f}, {+0.55f, 0.72f, -0.42f},
+        {-0.55f, 0.72f, +0.42f}, {+0.55f, 0.72f, +0.42f}
+      };
+      float mono_tmp[2048];
+      float top_tmp[4][2048];
+      float sh_lim_env = 0.0f;
+      float sh_lpl = 0.0f, sh_lpr = 0.0f;
+      while (!stop_flag) {
+        if (WaitForSingleObject(ev, 50) != WAIT_OBJECT_0) continue;
+        UINT32 pad = 0;
+        if (FAILED(ac->GetCurrentPadding(&pad))) continue;
+        UINT32 frames = (buf_frames > pad) ? (buf_frames - pad) : 0;
+        if (frames == 0) continue;
+        if (frames > 2048) frames = 2048;
+        BYTE *raw = nullptr;
+        if (FAILED(rc->GetBuffer(frames, &raw)) || !raw) continue;
+        float *out_lr = reinterpret_cast<float *>(raw);
+        memset(out_lr, 0, (size_t)frames * 2 * sizeof(float));
+
+        // 1) Drain 4 overhead ceiling-reflection channels through Steam Audio Binaural HRTF
+        EnterCriticalSection(&top_cs);
+        LONG trd = top_rd;
+        float top_peak[4]{};
+        for (UINT32 f = 0; f < frames; ++f) {
+          unsigned idx = (unsigned)((trd + (LONG)f) & RING_MASK) * 4;
+          for (int k = 0; k < 4; ++k) {
+            float v = top_acc[idx + k];
+            top_acc[idx + k] = 0.0f;
+            if (v > 0.70f || v < -0.70f) v = 0.70f * tanhf(v / 0.70f);
+            top_tmp[k][f] = v;
+            float av = fabsf(v);
+            if (av > top_peak[k]) top_peak[k] = av;
+          }
+        }
+        top_rd = trd + (LONG)frames;
+        LeaveCriticalSection(&top_cs);
+        for (int k = 0; k < 4; ++k) {
+          if (top_peak[k] > 1e-5f || top_v[k].out_avail > 0) {
+            steam_hrtf_voice_process(&sh, &top_v[k], top_tmp[k], out_lr, frames,
+                                     top_dir[k][0], top_dir[k][1], top_dir[k][2], 1.0f, 0.65f, 1);
+          }
+        }
+
+        // 2) Render active dynamic 3D objects through Steam Audio Binaural HRTF
+        LONG live_count = 0;
+        for (int i = 0; i < SH_MAX_DYN; ++i) {
+          ObjBuf &o = objs[i];
+          LONG rd = o.rd, wr = o.wr;
+          LONG avail = wr - rd;
+          if (!o.primed) {
+            if (avail >= 256) { o.primed = 1; o.need_fadein = 1; }
+            else avail = 0;
+          }
+          if (avail > (RING_FRAMES / 2)) { rd = wr - 1920; avail = wr - rd; o.need_fadein = 1; }
+          if (dyn_live[i] && o.primed && avail > 0 && avail < (LONG)frames) InterlockedIncrement(&stat_obj_under);
+          if (avail > 0) { dyn_live[i] = 1; dyn_idle[i] = 0; }
+          else if (dyn_live[i]) { dyn_idle[i]++; }
+          if (!dyn_live[i]) continue;
+          live_count++;
+          UINT32 copy = (avail > 0) ? ((UINT32)avail < frames ? (UINT32)avail : frames) : 0;
+          for (UINT32 f = 0; f < copy; ++f) mono_tmp[f] = o.ring[(rd + (LONG)f) & RING_MASK];
+          if (copy > 0 && o.need_fadein) {
+            UINT32 fi = copy < 128 ? copy : 128;
+            for (UINT32 f = 0; f < fi; ++f) mono_tmp[f] *= (float)f / (float)fi;
+            o.need_fadein = 0;
+          }
+          if (copy > 0) o.last_s = mono_tmp[copy - 1];
+          if (copy < frames) {
+            float lv = o.last_s;
+            for (UINT32 f = copy; f < frames; ++f) { lv *= 0.85f; mono_tmp[f] = lv; }
+            o.last_s = lv; o.need_fadein = 1;
+          }
+          if (copy > 0) InterlockedExchange(&o.rd, rd + (LONG)copy);
+
+          float dx = 0.0f, dy = 1.0f, dz = -1.0f;
+          if (o.pos_valid) {
+            float tx = o.sx, ty = o.sy, tz = o.sz;
+            float h = hypotf(tx, tz), r = hypotf(h, ty);
+            float az = h > 0.001f ? atan2f(tx, -tz) : o.azimuth;
+            float el = atan2f(ty, h);
+            if (!o.cur_init) {
+              o.azimuth = az; o.elevation = el; o.radius = r;
+              o.cur_sx = tx; o.cur_sy = ty; o.cur_sz = tz; o.cur_init = 1;
+            } else {
+              float dt = (float)frames / 48000.0f;
+              float alpha = 1.0f - expf(-dt / 0.025f);
+              float delta = remainderf(az - o.azimuth, 6.283185307f);
+              float limit = 48.0f * dt;
+              o.azimuth += fminf(limit, fmaxf(-limit, delta * alpha));
+              o.elevation += (el - o.elevation) * alpha;
+              o.radius += (r - o.radius) * alpha;
+            }
+            float plane = o.radius * cosf(o.elevation);
+            dx = plane * sinf(o.azimuth);
+            dy = o.radius * sinf(o.elevation);
+            dz = -plane * cosf(o.azimuth);
+          }
+          steam_hrtf_voice_process(&sh, &voices[i], mono_tmp, out_lr, frames, dx, dy, dz, 1.0f, 0.78f, 1);
+
+          if (dyn_idle[i] > 35) {
+            dyn_live[i] = 0; dyn_idle[i] = 0; o.primed = 0; o.cur_init = 0;
+            steam_hrtf_voice_reset(&sh, &voices[i]);
+          }
+        }
+        if (live_count > stat_obj_active_peak) stat_obj_active_peak = live_count;
+
+        for (UINT32 f = 0; f < frames; ++f) {
+          float l = out_lr[f * 2 + 0];
+          float r = out_lr[f * 2 + 1];
+          sh_lpl += 0.32f * (l - sh_lpl);
+          sh_lpr += 0.32f * (r - sh_lpr);
+          l += 0.35f * (l - sh_lpl);
+          r += 0.35f * (r - sh_lpr);
+          float pk = fabsf(l);
+          float pr = fabsf(r);
+          if (pr > pk) pk = pr;
+          if (pk > sh_lim_env) sh_lim_env += (pk - sh_lim_env) * 0.04f;
+          else sh_lim_env += (pk - sh_lim_env) * 0.00025f;
+          if (sh_lim_env > 0.85f) {
+            float g = 0.85f / sh_lim_env;
+            l *= g; r *= g;
+          }
+          if (l > 0.98f) l = 0.98f; else if (l < -0.98f) l = -0.98f;
+          if (r > 0.98f) r = 0.98f; else if (r < -0.98f) r = -0.98f;
+          out_lr[f * 2 + 0] = l;
+          out_lr[f * 2 + 1] = r;
+        }
+        rc->ReleaseBuffer(frames, 0);
+      }
+      ac->Stop();
+    }
+
+  cleanup:
+    active = 0;
+    for (int i = 0; i < SH_MAX_DYN; ++i) steam_hrtf_voice_destroy(&sh, &voices[i]);
+    for (int k = 0; k < 4; ++k) steam_hrtf_voice_destroy(&sh, &top_v[k]);
+    delete[] voices;
+    steam_hrtf_shutdown(&sh);
+    if (rc) rc->Release();
+    if (ev) CloseHandle(ev);
+    if (ac) ac->Release();
   }
 };
 

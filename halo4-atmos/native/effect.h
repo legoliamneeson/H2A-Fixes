@@ -6,30 +6,8 @@
 #ifdef H4_SPATIAL
 #include "redirect.h"
 #endif
-#include "../../ray-audio/mcc_ray_audio.h"
-
-struct H4RayEq {
-  float lp1[2]{}, lp2[2]{};
-  float glo = 1.f, gmi = 1.f, ghi = 1.f;
-  void process(float *pcm, unsigned n, int ch, const MccRayVoiceParams &p) {
-    if (!p.valid) return;
-    if (std::abs(glo - 1.f) < 0.002f && std::abs(gmi - 1.f) < 0.002f && std::abs(ghi - 1.f) < 0.002f &&
-        std::abs(p.eq_low - 1.f) < 0.002f && std::abs(p.eq_mid - 1.f) < 0.002f && std::abs(p.eq_high - 1.f) < 0.002f)
-      return;
-    constexpr float a1 = 0.06335f, a2 = 0.3675f, slew = 0.0007f;
-    float l1 = lp1[ch], l2 = lp2[ch];
-    for (unsigned i = 0; i < n; ++i) {
-      glo += (p.eq_low - glo) * slew;
-      gmi += (p.eq_mid - gmi) * slew;
-      ghi += (p.eq_high - ghi) * slew;
-      float x = pcm[i];
-      l1 += a1 * (x - l1);
-      l2 += a2 * (x - l2);
-      pcm[i] = l1 * glo + (l2 - l1) * gmi + (x - l2) * ghi;
-    }
-    lp1[ch] = l1; lp2[ch] = l2;
-  }
-};
+#include "../../ray-audio/mcc_ray_dsp.h"
+#include "../../ray-audio/steam_hrtf.h"
 #include <AK/AkWwiseSDKVersion.h>
 #include <AK/SoundEngine/Common/AkSoundEngine.h>
 #include <AK/SoundEngine/Common/IAkPlugin.h>
@@ -73,6 +51,25 @@ struct Slot {
 };
 #ifdef H4_SPATIAL
 inline Slot slots[h4mix::maxVoices]{};
+inline MccRayVoiceDsp rayDsps[h4mix::maxVoices]{};
+inline MccRayApi *rayApi = nullptr;
+inline SteamHrtfEngine shEng{};
+inline std::atomic<int> shState{0};
+inline SteamHrtfVoice shVoices[h4mix::maxVoices]{};
+inline int shInit[h4mix::maxVoices]{};
+inline wchar_t shDir[MAX_PATH]{};
+inline char shSofa[MAX_PATH]{};
+
+inline bool ensureInlineSh() {
+  int st = shState.load(std::memory_order_acquire);
+  if (st != 0) return st == 1;
+  if (steam_hrtf_init(&shEng, shDir, 48000, shSofa)) {
+    shState.store(1, std::memory_order_release);
+    return true;
+  }
+  shState.store(-1, std::memory_order_release);
+  return false;
+}
 #else
 inline Slot slots[16]{};
 #endif
@@ -90,7 +87,6 @@ struct Effect final : AK::IAkInPlaceEffectPlugin {
   unsigned peakBand = 0;
   unsigned index = 0, depth = 0;
   float masterGain = 1.f;
-  H4RayEq ray_eq{};
 #endif
   uint64_t instance = 0;
   AKRESULT Init(AK::IAkPluginMemAlloc *, AK::IAkEffectPluginContext *c,
@@ -117,6 +113,13 @@ struct Effect final : AK::IAkInPlaceEffectPlugin {
       }
     if (!sink)
       ++misses;
+#ifdef H4_SPATIAL
+    if (sink) {
+      mcc_ray_dsp_reset(&rayDsps[index]);
+      if (shInit[index] && shState.load(std::memory_order_acquire) == 1)
+        steam_hrtf_voice_reset(&shEng, &shVoices[index]);
+    }
+#endif
     return AK_Success;
   }
   AKRESULT Term(AK::IAkPluginMemAlloc *a) override {
@@ -138,6 +141,11 @@ struct Effect final : AK::IAkInPlaceEffectPlugin {
   AKRESULT Reset() override {
 #ifdef H4_SPATIAL
     redirect = {};
+    if (sink) {
+      mcc_ray_dsp_reset(&rayDsps[index]);
+      if (shInit[index] && shState.load(std::memory_order_acquire) == 1)
+        steam_hrtf_voice_reset(&shEng, &shVoices[index]);
+    }
 #endif
     return AK_Success;
   }
@@ -230,11 +238,80 @@ struct Effect final : AK::IAkInPlaceEffectPlugin {
       ++h4mix::stats.stereo;
     if (sink) {
       sink->emitter_id.store(context->GetGameObjectID(), std::memory_order_relaxed);
-      if (sink->ray_params.valid) {
-        ray_eq.process(b->GetChannel(0), b->uValidFrames, 0, sink->ray_params);
-        if (b->NumChannels() == 2) {
-          ray_eq.process(b->GetChannel(1), b->uValidFrames, 1, sink->ray_params);
+      MccRayVoiceParams rp = sink->ray_params;
+      bool want_refl = (rp.valid && rate == 48000 && rp.ceiling_refl_gain > 0.02f);
+      float rbuf[512];
+      float stereo_tmp[512 * 2];
+      unsigned n_tot = b->uValidFrames;
+      int ch = int(b->NumChannels());
+      float *ch0 = b->GetChannel(0);
+      float *ch1 = (ch == 2) ? b->GetChannel(1) : nullptr;
+      float rscale = 0.24f / (1.0f + 0.08f * std::max(0.f, pair.Distance()));
+      float sx = std::sin(pair.Azimuth());
+      float sz = -std::cos(pair.Azimuth());
+      for (unsigned off = 0; off < n_tot; ) {
+        unsigned blk = std::min(512u, n_tot - off);
+        int got_r = 0;
+        if (ch == 1) {
+          got_r = mcc_ray_dsp_process(&rayDsps[index], ch0 + off, int(blk), 1, int(rate), &rp, want_refl ? rbuf : nullptr);
+        } else {
+          for (unsigned k = 0; k < blk; ++k) {
+            stereo_tmp[k * 2 + 0] = ch0[off + k];
+            stereo_tmp[k * 2 + 1] = ch1[off + k];
+          }
+          got_r = mcc_ray_dsp_process(&rayDsps[index], stereo_tmp, int(blk), 2, int(rate), &rp, want_refl ? rbuf : nullptr);
+          for (unsigned k = 0; k < blk; ++k) {
+            ch0[off + k] = stereo_tmp[k * 2 + 0];
+            ch1[off + k] = stereo_tmp[k * 2 + 1];
+          }
         }
+        if (want_refl && got_r) {
+          for (unsigned k = 0; k < blk; ++k) {
+            float rv = rbuf[k] * rscale;
+            if (rv > 0.28f || rv < -0.28f) rv = 0.28f * std::tanh(rv / 0.28f);
+            rbuf[k] = rv;
+          }
+          if (rayApi && rayApi->hrtf_active && rayApi->hrtf_active() && rayApi->hrtf_mix_top_refl) {
+            rayApi->hrtf_mix_top_refl(rbuf, int(blk), sx, sz);
+          } else {
+            h4mix::topRefl.push(rbuf, blk, sx, sz);
+          }
+        }
+        off += blk;
+      }
+
+      // Synchronous inline per-source Steam Audio Binaural HRTF (0 ms latency, 0 cutouts, all 360 angles!)
+      if (rayApi && rayApi->hrtf_active && rayApi->hrtf_active() && rayApi->hrtf_mix_lr) {
+        if (!authored && rate == 48000 && std::isfinite(pair.Azimuth()) && std::isfinite(pair.Elevation()) &&
+            std::isfinite(pair.Distance()) && pair.Distance() > 0.8f && pair.Distance() < 60.0f && ensureInlineSh()) {
+          if (!shInit[index]) {
+            if (steam_hrtf_voice_init(&shEng, &shVoices[index])) shInit[index] = 1;
+          }
+          if (shInit[index]) {
+            float az = pair.Azimuth();
+            float el = std::clamp(pair.Elevation(), -1.55f, 1.55f);
+            float dx = std::sin(az) * std::cos(el);
+            float dy = std::sin(el);
+            float dz = -std::cos(az) * std::cos(el);
+            float g = 0.52f / (1.0f + 0.075f * pair.Distance());
+            float mono_b[512];
+            float lr_b[512 * 2];
+            for (unsigned off = 0; off < n_tot; ) {
+              unsigned blk = std::min(512u, n_tot - off);
+              for (unsigned k = 0; k < blk; ++k) {
+                float m = ch1 ? 0.5f * (ch0[off + k] + ch1[off + k]) : ch0[off + k];
+                mono_b[k] = std::isfinite(m) ? m : 0.f;
+                ch0[off + k] = 0.f;
+                if (ch1) ch1[off + k] = 0.f;
+              }
+              steam_hrtf_voice_process(&shEng, &shVoices[index], mono_b, lr_b, int(blk),
+                                       dx, dy, dz, 1.0f, g, 0);
+              rayApi->hrtf_mix_lr(lr_b, int(blk));
+              off += blk;
+            }
+          }
+        }
+        return;
       }
     }
     h4mix::Ray ray{pair.Azimuth(), pair.Elevation(), pair.Distance()};

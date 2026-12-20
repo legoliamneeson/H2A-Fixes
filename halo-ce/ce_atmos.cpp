@@ -131,12 +131,34 @@ struct TapEntry {
   volatile DWORD last_read_ms;
   volatile DWORD last_attach_ms;
   volatile float last_aud;
+  volatile float hrtf_px, hrtf_py, hrtf_pz, hrtf_aud;
+  volatile DWORD last_hrtf_ms;
   MccRayVoiceParams ray_params;
   MccRayVoiceDsp    ray_dsp;
+  SteamHrtfVoice    sh_v;
+  int               sh_init;
 };
 static TapEntry g_taps[TAP_MAP_N]{};
 
 static ce_atmos::Renderer g_renderer;
+static SteamHrtfEngine g_inline_sh{};
+static volatile LONG g_inline_sh_state = 0; // 0=uninit, 1=ready, -1=failed
+
+static bool ensure_inline_sh() {
+  LONG st = g_inline_sh_state;
+  if (st != 0) return st == 1;
+  wchar_t dir[MAX_PATH]{};
+  char sofa[MAX_PATH]{};
+  ce_atmos::get_ini_dir(dir, MAX_PATH);
+  ce_atmos::load_output_mode_ini(sofa, sizeof(sofa));
+  if (steam_hrtf_init(&g_inline_sh, dir, 48000, sofa)) {
+    g_inline_sh_state = 1;
+    logf("[ok] [InlineSteamHRTF] Halo CE synchronous per-source MIT KEMAR HRTF ready!");
+    return true;
+  }
+  g_inline_sh_state = -1;
+  return false;
+}
 
 static TapEntry *find_tap_by_ch(void *ch, bool create) {
   if (!ch) return nullptr;
@@ -169,6 +191,8 @@ static int __stdcall CEAtmosTap_release(FmodDspState *state) {
     void *ch = e->ch;
     e->dsp = nullptr;
     e->cur_gain = 0.0f;
+    e->last_hrtf_ms = 0;
+    if (e->sh_init && g_inline_sh_state == 1) steam_hrtf_voice_reset(&g_inline_sh, &e->sh_v);
     for (int i = 0; i < ce_atmos::MAX_DYN; ++i) {
       if (g_slots[i].ch == ch) { g_slots[i].active = 0; }
     }
@@ -211,10 +235,46 @@ static int __stdcall CEAtmosTap_read(FmodDspState *state, float *inbuf, float *o
           if (rv > 0.50f || rv < -0.50f) rv = 0.50f * tanhf(rv / 0.50f);
           rbuf[k] = rv;
         }
-        g_renderer.push_top_overflow(rbuf, rblk, te->ray_params.ceiling_refl_dir[0], te->ray_params.ceiling_refl_dir[2]);
+        if (g_ray.hrtf_active && g_ray.hrtf_active() && g_ray.hrtf_mix_top_refl) {
+          g_ray.hrtf_mix_top_refl(rbuf, (int)rblk, te->ray_params.ceiling_refl_dir[0], te->ray_params.ceiling_refl_dir[2]);
+        } else {
+          g_renderer.push_top_overflow(rbuf, rblk, te->ray_params.ceiling_refl_dir[0], te->ray_params.ceiling_refl_dir[2]);
+        }
       }
       roff += rblk;
     }
+  }
+
+  // Synchronous inline per-source Steam Audio Binaural HRTF (0 ms latency, 0 cutouts, all 360 angles!)
+  if (g_ray.hrtf_active && g_ray.hrtf_active() && g_ray.hrtf_mix_lr) {
+    if ((GetTickCount() - te->last_hrtf_ms < 250) && te->hrtf_aud >= 0.015f && ensure_inline_sh()) {
+      if (!te->sh_init) {
+        if (steam_hrtf_voice_init(&g_inline_sh, &te->sh_v)) te->sh_init = 1;
+      }
+      if (te->sh_init) {
+        float px = te->hrtf_px, py = te->hrtf_py, pz = te->hrtf_pz;
+        float gain = clampf(te->hrtf_aud * 0.90f, 0.0f, 0.90f);
+        float inv_ch = 1.0f / (float)outch;
+        float mono_b[512];
+        float lr_b[512 * 2];
+        unsigned off = 0;
+        while (off < length) {
+          unsigned blk = length - off;
+          if (blk > 512) blk = 512;
+          for (unsigned k = 0; k < blk; ++k) {
+            float m = 0.0f;
+            float *s = outbuf + (size_t)(off + k) * (size_t)outch;
+            for (int c = 0; c < outch; ++c) { m += s[c]; s[c] = 0.0f; }
+            mono_b[k] = m * inv_ch;
+          }
+          steam_hrtf_voice_process(&g_inline_sh, &te->sh_v, mono_b, lr_b, (int)blk,
+                                   px, py, pz, 1.0f, gain, 0);
+          g_ray.hrtf_mix_lr(lr_b, (int)blk);
+          off += blk;
+        }
+      }
+    }
+    return 0;
   }
 
   int slot = -1;
@@ -246,10 +306,14 @@ static int __stdcall CEAtmosTap_read(FmodDspState *state, float *inbuf, float *o
   // Smooth continuous elevation crossfade (zero hard cuts between ear-level & overhead!):
   // Keep clean headroom (0.85 + 0.30*eb, capped at 0.85, gentle tanhf soft-clip) so
   // hot FMOD voices never distort or crackle in the overhead speakers!
+  bool is_sh = (g_renderer.output_mode == ce_atmos::MODE_STEAM_HRTF);
   float eb = clampf((sy - 0.25f) / 0.75f, 0.0f, 1.0f);
-  float tgt = aud * wmix * (0.85f + 0.30f * eb);
-  if (tgt > 0.85f) tgt = 0.85f;
-  float tgt_dry = g_renderer.is_primed(slot) ? (1.0f - wmix * 0.90f) : 1.0f;
+  float tgt = aud * wmix * (is_sh ? 0.55f : (0.85f + 0.30f * eb));
+  if (tgt > (is_sh ? 0.55f : 0.85f)) tgt = is_sh ? 0.55f : 0.85f;
+  // In SteamHRTF mode, leave ear-level dry intact in the 7.1 Virtual Surround HRTF bed (zero cutouts!)
+  // and only pull elevated voices (sy > 0.10) — identical to Halo 2!
+  float elev_pull = (is_sh && sy <= 0.10f) ? 0.0f : 0.90f;
+  float tgt_dry = g_renderer.is_primed(slot) ? (1.0f - wmix * elev_pull) : 1.0f;
 
   float cg = te->cur_gain;
   float cd = te->cur_dry;
@@ -448,6 +512,44 @@ static int hk_set3d(void *ch, const Vec *pos, const Vec *vel) {
   float len = sqrtf(px*px + py*py + pz*pz);
   if (len > 1e-5f) { px /= len; py /= len; pz /= len; }
 
+  // Synchronous inline per-source SteamHRTF: route ALL 3D voices at every elevation (front/back/below/above)
+  if (g_ray.hrtf_active && g_ray.hrtf_active()) {
+    float aud = 0.25f;
+    if (f_get_aud) {
+      float a = 0.0f;
+      if (f_get_aud(ch, &a, true) == 0) aud = a;
+    }
+    if (aud >= 0.015f) {
+      DWORD hnow = GetTickCount();
+      EnterCriticalSection(&g_slot_cs);
+      TapEntry *te = find_tap_by_ch(ch, true);
+      bool need_att = false;
+      if (te) {
+        te->hrtf_px = px; te->hrtf_py = py; te->hrtf_pz = pz;
+        te->hrtf_aud = aud;
+        te->last_hrtf_ms = hnow;
+        if (!te->dsp && (hnow - te->last_attach_ms > 500)) {
+          te->last_attach_ms = hnow;
+          need_att = true;
+        }
+      }
+      LeaveCriticalSection(&g_slot_cs);
+      if (need_att && f_create_dsp && f_add_dsp && g_system) {
+        FmodDspDesc desc = make_tap_desc();
+        void *dsp = nullptr;
+        if (f_create_dsp(g_system, &desc, &dsp, true) == 0 && dsp) {
+          if (f_add_dsp(ch, dsp, nullptr) == 0) {
+            EnterCriticalSection(&g_slot_cs);
+            TapEntry *te2 = find_tap_by_ch(ch, true);
+            if (te2) { te2->dsp = dsp; te2->last_read_ms = hnow; }
+            LeaveCriticalSection(&g_slot_cs);
+          }
+        }
+      }
+    }
+    return r;
+  }
+
   // Check if this channel already owns a slot (hysteresis prevents hard on/off cuts!)
   int existing = -1;
   int maxd = g_renderer.max_dyn;
@@ -456,15 +558,19 @@ static int hk_set3d(void *ch, const Vec *pos, const Vec *vel) {
     if (g_slots[i].ch == ch && g_slots[i].active) { existing = i; break; }
   }
 
-  // Enter elevated dome above py > 0.10, stay alive with smooth fade down to py > 0.02
-  if ((existing < 0 && py <= 0.10f) || (existing >= 0 && py <= 0.02f)) {
-    if (existing >= 0) g_slots[existing].active = 0;
-    return r;
+  // In SteamHRTF mode, route ALL 3D voices at every elevation on top of the 7.1 Virtual Surround bed
+  // (identical to Halo 2: zero dry muting at ear level = zero cutouts, pinpoint 360 MIT KEMAR HRTF!).
+  bool is_sh = (g_renderer.output_mode == ce_atmos::MODE_STEAM_HRTF);
+  float wet_mix = 1.0f;
+  if (!is_sh) {
+    if ((existing < 0 && py <= 0.10f) || (existing >= 0 && py <= 0.02f)) {
+      if (existing >= 0) g_slots[existing].active = 0;
+      return r;
+    }
+    // Wide smoothstep crossfade wet_mix: 0 at py=0.04 -> 1 at py=0.52 (silky speaker glide!)
+    float wt = clampf((py - 0.04f) / 0.48f, 0.0f, 1.0f);
+    wet_mix = wt * wt * (3.0f - 2.0f * wt);
   }
-
-  // Wide smoothstep crossfade wet_mix: 0 at py=0.04 -> 1 at py=0.52 (silky speaker glide!)
-  float wt = clampf((py - 0.04f) / 0.48f, 0.0f, 1.0f);
-  float wet_mix = wt * wt * (3.0f - 2.0f * wt);
 
   // Home Theater uses ceiling-dome lift for up-firing drivers;
   // Dolby Atmos for Headphones uses natural spherical elevation for accurate pinna HRTF.
