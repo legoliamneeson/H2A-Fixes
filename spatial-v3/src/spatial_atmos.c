@@ -60,6 +60,7 @@ typedef struct {
     int cur_init;
     int primed;
     LONG waiting_wr;
+    int wait_ticks;
     volatile LONG generation, rendered_generation, rendered_ms;
     float last_s;
     int need_fadein;
@@ -978,12 +979,23 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
             LONG wr = o->wr;
             LONG avail = wr - rd;
             if (!o->primed) {
-                /* 30ms (1440 samples) priming cleanly absorbs Miles 48-sample vs WASAPI 480-sample jitter! */
-                if (avail >= 1440 || (avail > 0 && wr == o->waiting_wr)) {
+                /* 40ms (1920 samples) priming cleanly eliminates Miles 48-sample vs WASAPI 480-sample
+                   underrun pops; only early-prime short clips after 2 consecutive idle ticks! */
+                if (avail >= 1920) {
                     o->primed = 1;
                     o->need_fadein = 1;
+                    o->wait_ticks = 0;
+                } else if (avail > 0 && wr == o->waiting_wr) {
+                    if (++o->wait_ticks >= 2) {
+                        o->primed = 1;
+                        o->need_fadein = 1;
+                        o->wait_ticks = 0;
+                    } else {
+                        avail = 0;
+                    }
                 } else {
                     o->waiting_wr = wr;
+                    o->wait_ticks = 0;
                     avail = 0;
                 }
             }
@@ -1069,7 +1081,7 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                             dst[f] = lv;
                         }
                         o->last_s = lv;
-                        if (copy == 0 && dyn_idle[i] >= 2) o->need_fadein = 1;
+                        o->need_fadein = 1;
                     }
                     if (copy > 0 && generation[i] == o->generation) {
                         InterlockedExchange(&o->rd, rd + (LONG)copy);

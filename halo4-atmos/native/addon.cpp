@@ -202,22 +202,29 @@ struct Run {
         stop();
       return;
     }
-    if (active && listener && position && g_ray.set_listener && g_ray.update_voice) {
-      AkListenerPosition view{};
-      if (listener(0, view) == AK_Success) {
-        g_ray.set_listener(MCC_GAME_HALO4,
-                           view.Position.X, view.Position.Y, view.Position.Z,
-                           view.OrientationFront.X, view.OrientationFront.Y, view.OrientationFront.Z,
-                           view.OrientationTop.X, view.OrientationTop.Y, view.OrientationTop.Z);
-        for (auto &slot : h4fx::slots) {
-          if (!slot.held.load(std::memory_order_relaxed)) continue;
-          uint64_t eid = slot.emitter_id.load(std::memory_order_relaxed);
-          if (!eid || eid == AK_INVALID_GAME_OBJECT) continue;
-          AkSoundPosition src{};
-          if (position(eid, src) == AK_Success) {
-            g_ray.update_voice(eid, MCC_GAME_HALO4, src.Position.X, src.Position.Y, src.Position.Z, &slot.ray_params);
-            slot.last_ray_ms.store(GetTickCount(), std::memory_order_relaxed);
-          }
+    if (active && listener && g_ray.set_listener) {
+      // Only read static listener pose (NEVER call AK::Query::GetPosition from worker thread —
+      // calling GetPosition cross-thread races Wwise's CAkRegistryMgr and crashes halo4.dll!).
+      static ULONGLONG nextLis = 0;
+      if (now >= nextLis) {
+        nextLis = now + 32;
+        AkListenerPosition view{};
+        if (listener(0, view) == AK_Success &&
+            std::isfinite(view.Position.X) && std::isfinite(view.Position.Y) && std::isfinite(view.Position.Z)) {
+          h4fx::lisPx.store(view.Position.X, std::memory_order_relaxed);
+          h4fx::lisPy.store(view.Position.Y, std::memory_order_relaxed);
+          h4fx::lisPz.store(view.Position.Z, std::memory_order_relaxed);
+          h4fx::lisFx.store(view.OrientationFront.X, std::memory_order_relaxed);
+          h4fx::lisFy.store(view.OrientationFront.Y, std::memory_order_relaxed);
+          h4fx::lisFz.store(view.OrientationFront.Z, std::memory_order_relaxed);
+          h4fx::lisUx.store(view.OrientationTop.X, std::memory_order_relaxed);
+          h4fx::lisUy.store(view.OrientationTop.Y, std::memory_order_relaxed);
+          h4fx::lisUz.store(view.OrientationTop.Z, std::memory_order_relaxed);
+          h4fx::lisValid.store(1, std::memory_order_release);
+          g_ray.set_listener(MCC_GAME_HALO4,
+                             view.Position.X, view.Position.Y, view.Position.Z,
+                             view.OrientationFront.X, view.OrientationFront.Y, view.OrientationFront.Z,
+                             view.OrientationTop.X, view.OrientationTop.Y, view.OrientationTop.Z);
         }
       }
     }

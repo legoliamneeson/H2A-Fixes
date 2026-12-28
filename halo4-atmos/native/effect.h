@@ -54,6 +54,10 @@ struct Slot {
 inline Slot slots[h4mix::maxVoices]{};
 inline MccRayVoiceDsp rayDsps[h4mix::maxVoices]{};
 inline MccRayApi *rayApi = nullptr;
+inline std::atomic<int> lisValid{0};
+inline std::atomic<float> lisPx{0}, lisPy{0}, lisPz{0};
+inline std::atomic<float> lisFx{0}, lisFy{0}, lisFz{1};
+inline std::atomic<float> lisUx{0}, lisUy{1}, lisUz{0};
 inline SteamHrtfEngine shEng{};
 inline std::atomic<int> shState{0};
 inline SteamHrtfVoice shVoices[h4mix::maxVoices]{};
@@ -239,15 +243,36 @@ struct Effect final : AK::IAkInPlaceEffectPlugin {
       ++h4mix::stats.stereo;
     if (sink) {
       sink->emitter_id.store(context->GetGameObjectID(), std::memory_order_relaxed);
-      // Protect Halo 4 authored 1st-person/UI voices, wide stereo environmental beds (ch==2),
-      // and persistent level-start ambient loops (playingID < 32 or distance > 45m) from
-      // point-ray wall occlusion so Requiem/level environmental ambience NEVER cuts out!
+      // Compute world-space emitter position directly on the Wwise audio thread from cached
+      // listener + pair (az, el, dist) — ZERO cross-thread AK::Query::GetPosition calls (fixes halo4.dll crash!).
+      // Protect authored 1st-person/UI voices, wide stereo environmental beds (ch==2), and persistent
+      // level-start ambient loops (playingID < 32 or distance > 45m) from point-ray wall occlusion.
       const AkPlayingID pid = context->GetPlayingID();
-      const bool allow_ray = !authored && b->NumChannels() == 1 && pid >= 32 && pair.Distance() <= 45.f &&
-                             (GetTickCount() - sink->last_ray_ms.load(std::memory_order_relaxed) < 250);
+      const float dist = pair.Distance();
+      const bool allow_ray = !authored && b->NumChannels() == 1 && pid >= 32 &&
+                             std::isfinite(dist) && dist >= 1.5f && dist <= 45.f &&
+                             rayApi && rayApi->update_voice && lisValid.load(std::memory_order_acquire);
       MccRayVoiceParams rp{};
-      if (allow_ray && sink->ray_params.valid) {
-        rp = sink->ray_params;
+      if (allow_ray) {
+        float lpx = lisPx.load(std::memory_order_relaxed);
+        float lpy = lisPy.load(std::memory_order_relaxed);
+        float lpz = lisPz.load(std::memory_order_relaxed);
+        float fx = lisFx.load(std::memory_order_relaxed), fy = lisFy.load(std::memory_order_relaxed), fz = lisFz.load(std::memory_order_relaxed);
+        float ux = lisUx.load(std::memory_order_relaxed), uy = lisUy.load(std::memory_order_relaxed), uz = lisUz.load(std::memory_order_relaxed);
+        float fl = std::sqrt(fx*fx + fy*fy + fz*fz); if (fl > 1e-5f) { fx /= fl; fy /= fl; fz /= fl; }
+        float ul = std::sqrt(ux*ux + uy*uy + uz*uz); if (ul > 1e-5f) { ux /= ul; uy /= ul; uz /= ul; }
+        // Wwise left-handed: right = up x front
+        float rx = uy*fz - uz*fy, ry = uz*fx - ux*fz, rz = ux*fy - uy*fx;
+        float rl = std::sqrt(rx*rx + ry*ry + rz*rz); if (rl > 1e-5f) { rx /= rl; ry /= rl; rz /= rl; }
+        float az = pair.Azimuth(), el = std::clamp(pair.Elevation(), -1.55f, 1.55f);
+        float ce = std::cos(el);
+        float lf = dist * ce * std::cos(az);
+        float lr = dist * ce * std::sin(az);
+        float lu = dist * std::sin(el);
+        float ex = lpx + lf*fx + lr*rx + lu*ux;
+        float ey = lpy + lf*fy + lr*ry + lu*uy;
+        float ez = lpz + lf*fz + lr*rz + lu*uz;
+        rayApi->update_voice(context->GetGameObjectID(), MCC_GAME_HALO4, ex, ey, ez, &rp);
       } else {
         rp.valid = 0;
         rp.eq_low = rp.eq_mid = rp.eq_high = rp.occlusion = 1.0f;
