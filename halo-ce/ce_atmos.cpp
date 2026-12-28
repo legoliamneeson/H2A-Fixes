@@ -130,6 +130,7 @@ struct TapEntry {
   float cur_dry;
   volatile DWORD last_read_ms;
   volatile DWORD last_attach_ms;
+  volatile DWORD last_ray_ms;
   volatile float last_aud;
   volatile float hrtf_px, hrtf_py, hrtf_pz, hrtf_aud;
   volatile DWORD last_hrtf_ms;
@@ -191,7 +192,11 @@ static int __stdcall CEAtmosTap_release(FmodDspState *state) {
     void *ch = e->ch;
     e->dsp = nullptr;
     e->cur_gain = 0.0f;
+    e->cur_dry = 1.0f;
     e->last_hrtf_ms = 0;
+    e->last_ray_ms = 0;
+    e->ray_params = {};
+    mcc_ray_dsp_reset(&e->ray_dsp);
     if (e->sh_init && g_inline_sh_state == 1) steam_hrtf_voice_reset(&g_inline_sh, &e->sh_v);
     for (int i = 0; i < ce_atmos::MAX_DYN; ++i) {
       if (g_slots[i].ch == ch) { g_slots[i].active = 0; }
@@ -221,27 +226,47 @@ static int __stdcall CEAtmosTap_read(FmodDspState *state, float *inbuf, float *o
   te->last_read_ms = GetTickCount();
   void *ch = te->ch;
 
-  if (te && te->ray_params.valid) {
-    float raud = clampf(te->last_aud, 0.0f, 1.0f);
-    float rbuf[512];
-    unsigned roff = 0;
-    while (roff < length) {
-      unsigned rblk = length - roff;
-      if (rblk > 512) rblk = 512;
-      if (mcc_ray_dsp_process(&te->ray_dsp, outbuf + (size_t)roff * (size_t)outch, (int)rblk, outch, 48000, &te->ray_params, rbuf) && raud > 0.03f) {
-        // Scale ceiling reflection by FMOD's real distance attenuation and soft-clip to prevent any static!
-        for (unsigned k = 0; k < rblk; ++k) {
-          float rv = rbuf[k] * raud * 0.55f;
-          if (rv > 0.50f || rv < -0.50f) rv = 0.50f * tanhf(rv / 0.50f);
-          rbuf[k] = rv;
+  if (te) {
+    bool ray_live = te->ray_params.valid && ((GetTickCount() - te->last_ray_ms) < 200);
+    if (!ray_live) {
+      // Recycled / 2D / 1st-person FMOD channel: smoothly restore ray DSP to neutral (1.0) so voices never stay stuck occluded!
+      MccRayVoiceParams neutral{};
+      neutral.valid = 0;
+      neutral.eq_low = neutral.eq_mid = neutral.eq_high = 1.0f;
+      mcc_ray_dsp_process(&te->ray_dsp, outbuf, (int)length, outch, 48000, &neutral, nullptr);
+    } else {
+      float raud = clampf(te->last_aud, 0.0f, 1.0f);
+      bool want_refl = (raud > 0.12f && te->ray_params.ceiling_refl_gain > 0.08f);
+      float rbuf[512];
+      unsigned roff = 0;
+      while (roff < length) {
+        unsigned rblk = length - roff;
+        if (rblk > 512) rblk = 512;
+        if (mcc_ray_dsp_process(&te->ray_dsp, outbuf + (size_t)roff * (size_t)outch, (int)rblk, outch, 48000, &te->ray_params, want_refl ? rbuf : nullptr) && want_refl) {
+          for (unsigned k = 0; k < rblk; ++k) {
+            float rv = rbuf[k] * raud * 0.16f;
+            if (rv > 0.22f || rv < -0.22f) rv = 0.22f * tanhf(rv / 0.22f);
+            rbuf[k] = rv;
+          }
+          if (g_ray.hrtf_active && g_ray.hrtf_active() && g_ray.hrtf_mix_top_refl) {
+            g_ray.hrtf_mix_top_refl(rbuf, (int)rblk, te->ray_params.ceiling_refl_dir[0], te->ray_params.ceiling_refl_dir[2]);
+          } else {
+            g_renderer.push_top_overflow(rbuf, rblk, te->ray_params.ceiling_refl_dir[0], te->ray_params.ceiling_refl_dir[2], roff);
+          }
         }
-        if (g_ray.hrtf_active && g_ray.hrtf_active() && g_ray.hrtf_mix_top_refl) {
-          g_ray.hrtf_mix_top_refl(rbuf, (int)rblk, te->ray_params.ceiling_refl_dir[0], te->ray_params.ceiling_refl_dir[2]);
-        } else {
-          g_renderer.push_top_overflow(rbuf, rblk, te->ray_params.ceiling_refl_dir[0], te->ray_params.ceiling_refl_dir[2]);
+        if (g_ray.reverb_push && raud >= 0.05f) {
+          float rev_in[512];
+          if (outch == 1) {
+            memcpy(rev_in, outbuf + (size_t)roff, (size_t)rblk * sizeof(float));
+          } else {
+            for (unsigned k = 0; k < rblk; ++k) {
+              rev_in[k] = 0.5f * (outbuf[(size_t)(roff + k) * (size_t)outch] + outbuf[(size_t)(roff + k) * (size_t)outch + 1]);
+            }
+          }
+          g_ray.reverb_push(rev_in, (int)rblk, raud * 0.45f);
         }
+        roff += rblk;
       }
-      roff += rblk;
     }
   }
 
@@ -311,8 +336,8 @@ static int __stdcall CEAtmosTap_read(FmodDspState *state, float *inbuf, float *o
   float tgt = aud * wmix * (is_sh ? 0.55f : (0.85f + 0.30f * eb));
   if (tgt > (is_sh ? 0.55f : 0.85f)) tgt = is_sh ? 0.55f : 0.85f;
   // In SteamHRTF mode, leave ear-level dry intact in the 7.1 Virtual Surround HRTF bed (zero cutouts!)
-  // and only pull elevated voices (sy > 0.10) — identical to Halo 2!
-  float elev_pull = (is_sh && sy <= 0.10f) ? 0.0f : 0.90f;
+  // and in Home Theater use moderate dry-pull (0.55) so slot transitions never dip or chop!
+  float elev_pull = (is_sh && sy <= 0.10f) ? 0.0f : (g_renderer.is_headphones ? 0.85f : 0.55f);
   float tgt_dry = g_renderer.is_primed(slot) ? (1.0f - wmix * elev_pull) : 1.0f;
 
   float cg = te->cur_gain;
@@ -365,7 +390,7 @@ static FmodDspDesc make_tap_desc() {
 static int hk_set_listener(void *sys, int listener, const Vec *pos, const Vec *vel, const Vec *fwd, const Vec *up) {
   int r = o_set_listener(sys, listener, pos, vel, fwd, up);
   if (listener == 0) {
-    if (!g_renderer.active) g_renderer.start(logf);
+    if (!g_renderer.active) { g_renderer.reverb_pull = g_ray.reverb_pull_quad; g_renderer.mix_get = g_ray.get_speaker_mix; g_renderer.start(logf); }
     if (sys && !g_system) {
       g_system = sys;
       logf("[SYSTEM] SystemI=%p (from set3DListenerAttributes)", sys);
@@ -453,6 +478,7 @@ static int hk_set3d(void *ch, const Vec *pos, const Vec *vel) {
     TapEntry *te_ray = find_tap_by_ch(ch, raud >= 0.05f);
     if (te_ray) {
       te_ray->last_aud = raud;
+      te_ray->last_ray_ms = rnow;
       g_ray.update_voice((uint64_t)(uintptr_t)ch, MCC_GAME_HALO1, pos->x, pos->y, pos->z, &te_ray->ray_params);
       // Cap live ray-attached FMOD DSPs to <= 20 audible channels so FMOD never starves or pops!
       if (raud >= 0.06f && g_ray.is_active && g_ray.is_active() &&
@@ -482,10 +508,17 @@ static int hk_set3d(void *ch, const Vec *pos, const Vec *vel) {
     }
   }
   if (dist < 1.2f || dist > 120.0f) {
-    // Near-player or invalid: release any slot owned by this channel
+    // Near-player (1st-person gun/dialogue) or invalid: clear stale ray occlusion & release any slot!
+    EnterCriticalSection(&g_slot_cs);
+    TapEntry *te_clr = find_tap_by_ch(ch, false);
+    if (te_clr) {
+      te_clr->ray_params.valid = 0;
+      te_clr->last_ray_ms = 0;
+    }
     for (int i = 0; i < ce_atmos::MAX_DYN; ++i) {
       if (g_slots[i].ch == ch && g_slots[i].active) { g_slots[i].active = 0; break; }
     }
+    LeaveCriticalSection(&g_slot_cs);
     return r;
   }
 
@@ -563,29 +596,28 @@ static int hk_set3d(void *ch, const Vec *pos, const Vec *vel) {
   bool is_sh = (g_renderer.output_mode == ce_atmos::MODE_STEAM_HRTF);
   float wet_mix = 1.0f;
   if (!is_sh) {
-    if ((existing < 0 && py <= 0.10f) || (existing >= 0 && py <= 0.02f)) {
+    if ((existing < 0 && py <= 0.20f) || (existing >= 0 && py <= 0.12f)) {
       if (existing >= 0) g_slots[existing].active = 0;
       return r;
     }
-    // Wide smoothstep crossfade wet_mix: 0 at py=0.04 -> 1 at py=0.52 (silky speaker glide!)
-    float wt = clampf((py - 0.04f) / 0.48f, 0.0f, 1.0f);
+    // Clean elevation crossfade wet_mix: 0 at py=0.12 -> 1 at py=0.56 (keeps horizontal 7.1 razor sharp!)
+    float wt = clampf((py - 0.12f) / 0.44f, 0.0f, 1.0f);
     wet_mix = wt * wt * (3.0f - 2.0f * wt);
   }
 
-  // Home Theater uses ceiling-dome lift for up-firing drivers;
-  // Dolby Atmos for Headphones uses natural spherical elevation for accurate pinna HRTF.
+  // Home Theater uses upper-hemisphere unit sphere (y=0.42..0.98, rad=1.0) so physical overhead speakers fire clearly!
   float dome_y = py;
   if (!g_renderer.is_headphones) {
-    float t = clampf((py - 0.05f) / 0.60f, 0.0f, 1.0f);
-    dome_y = powf(t, 0.72f) * 0.95f;
-    float dome_h = sqrtf(1.0f - dome_y * dome_y);
+    float t = clampf((py - 0.12f) / 0.56f, 0.0f, 1.0f);
+    dome_y = 0.42f + 0.56f * powf(t, 0.72f);
+    float dome_h = sqrtf(fmaxf(0.0f, 1.0f - dome_y * dome_y));
     float hlen = sqrtf(px*px + pz*pz);
     if (hlen > 1e-5f) { px = (px / hlen) * dome_h; pz = (pz / hlen) * dome_h; }
     else { px = 0.0f; pz = 0.0f; }
   }
   float rad = g_renderer.is_headphones
-    ? (0.45f + 1.0f * clampf(dist / 25.0f, 0.0f, 1.0f))
-    : (1.0f + 0.8f * clampf(dist / 25.0f, 0.0f, 1.0f));
+    ? (0.45f + 0.90f * clampf(dist / 25.0f, 0.0f, 1.0f))
+    : 1.0f;
   float sx = px * rad, sy = dome_y * rad, sz = pz * rad;
 
   float aud = 0.25f;
@@ -601,18 +633,15 @@ static int hk_set3d(void *ch, const Vec *pos, const Vec *vel) {
   DWORD now = GetTickCount();
 
   EnterCriticalSection(&g_slot_cs);
-  int slot = existing, free_slot = -1, quiet_slot = -1;
-  float quiet_aud = aud * 0.4f;
+  int slot = existing, free_slot = -1;
   if (slot < 0) {
     for (int i = 0; i < maxd; ++i) {
       if (!g_slots[i].active || (now - g_slots[i].last_ms > 550)) {
         if (free_slot < 0) free_slot = i;
-      } else if ((now - g_slots[i].start_ms > 600) && g_slots[i].aud < quiet_aud) {
-        quiet_aud = g_slots[i].aud;
-        quiet_slot = i;
       }
     }
-    slot = (free_slot >= 0) ? free_slot : quiet_slot;
+    // Never steal an actively playing slot mid-sound!
+    slot = free_slot;
   }
 
   bool need_attach = false;
@@ -806,7 +835,7 @@ static DWORD WINAPI worker_proc(LPVOID) {
 
 } // namespace
 
-BOOL WINAPI DllMain(HMODULE self, DWORD reason, LPVOID) {
+BOOL WINAPI DllMain(HMODULE self, DWORD reason, LPVOID reserved) {
   if (reason == DLL_PROCESS_ATTACH) {
     DisableThreadLibraryCalls(self);
     InitializeCriticalSection(&g_log_cs);
@@ -823,12 +852,12 @@ BOOL WINAPI DllMain(HMODULE self, DWORD reason, LPVOID) {
     g_worker = CreateThread(nullptr, 0, worker_proc, nullptr, 0, nullptr);
   } else if (reason == DLL_PROCESS_DETACH) {
     g_stop.store(true);
-    if (g_worker) {
+    if (!reserved && g_worker) {
       WaitForSingleObject(g_worker, 1000);
       CloseHandle(g_worker);
       g_worker = nullptr;
     }
-    if (g_log) { fclose(g_log); g_log = nullptr; }
+    if (!reserved && g_log) { fclose(g_log); g_log = nullptr; }
   }
   return TRUE;
 }

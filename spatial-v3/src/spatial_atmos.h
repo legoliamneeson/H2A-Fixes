@@ -29,6 +29,8 @@ void atmos_push_bed2(const float *interleaved, unsigned frames, int nch);
 void atmos_push_obj(int slot, const float *in, unsigned frames, int stride,
                     float sx, float sy, float sz, int valid);
 void atmos_push_ray_refl(const float *mono, unsigned frames, float sx, float sz);
+void atmos_set_reverb_pull(int (__cdecl *fn)(float *, float *, float *, float *, int));
+void atmos_set_mix_get(void (__cdecl *fn)(void *));
 int atmos_overhead_live(int slot);
 int atmos_obj_pending(int slot);
 void atmos_reset_obj(int slot);

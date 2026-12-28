@@ -237,7 +237,7 @@ void atmos_push_ray_refl(const float *mono, unsigned frames, float sx, float sz)
     g2 = sqrtf((1.0f - r) * (1.0f - f));
     g3 = sqrtf(r * (1.0f - f));
 
-    EnterCriticalSection(&g_top_refl_cs);
+    if (!TryEnterCriticalSection(&g_top_refl_cs)) return;
     base_wr = g_top_refl_rd + 960;
     if (g_top_refl_wr < base_wr) g_top_refl_wr = base_wr;
     w = base_wr;
@@ -251,6 +251,28 @@ void atmos_push_ray_refl(const float *mono, unsigned frames, float sx, float sz)
     }
     if (w + (LONG)frames > g_top_refl_wr) g_top_refl_wr = w + (LONG)frames;
     LeaveCriticalSection(&g_top_refl_cs);
+}
+
+static int (__cdecl *g_reverb_pull)(float *, float *, float *, float *, int) = NULL;
+static void (__cdecl *g_mix_get)(void *) = NULL;
+
+typedef struct {
+    float dyn_gain;
+    float height_gain;
+    float bed_gain;
+    float directionality;
+    float elevation_lift;
+    float turn_smooth_ms;
+} H2SpeakerMix;
+
+void atmos_set_reverb_pull(int (__cdecl *fn)(float *, float *, float *, float *, int))
+{
+    g_reverb_pull = fn;
+}
+
+void atmos_set_mix_get(void (__cdecl *fn)(void *))
+{
+    g_mix_get = fn;
 }
 
 static int atmos_pull_ray_refl(float out[4][2048], UINT32 frames)
@@ -284,6 +306,15 @@ static int atmos_pull_ray_refl(float out[4][2048], UINT32 frames)
         }
     }
     LeaveCriticalSection(&g_top_refl_cs);
+    if (g_reverb_pull) {
+        static float rev_q[4][2048];
+        if (g_reverb_pull(rev_q[0], rev_q[1], rev_q[2], rev_q[3], (int)frames)) {
+            for (int c = 0; c < 4; c++) {
+                for (f = 0; f < frames; f++) out[c][f] += rev_q[c][f];
+            }
+            has_sig = 1;
+        }
+    }
     return has_sig;
 }
 
@@ -730,6 +761,9 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
             continue;
         }
 
+        H2SpeakerMix smix = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, g_is_headphones ? 22.0f : 28.0f };
+        if (g_mix_get) g_mix_get(&smix);
+
         /* 1. Static 7.1.4 bed (sums up to 4 Miles DS buffers cleanly into 8 ear-level + 4 HPF overhead channels) */
         {
             LONG rd[ATMOS_MAX_BEDS];
@@ -804,11 +838,12 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                     gains[2] = 1.0f;
                 }
                 float power = 0;
+                float pan_exp = 2.0f + smix.directionality; /* 2.5..3.5: higher = sharper speaker directionality */
                 for (c=0; c<ATMOS_BED_CH; c++) {
                     float a = fmaxf(gains[c], 0);
-                    if (c >= 8) a *= fminf(1, fmaxf(0, y*2));
+                    if (c >= 8) a *= fminf(1, fmaxf(0, y * 2.0f * smix.elevation_lift));
                     if (!(want_mask & BED_TYPES[c]) && c != 2) a = 0;
-                    gains[c] = a*a*a;
+                    gains[c] = powf(a, pan_exp);
                     power += gains[c]*gains[c];
                 }
                 float scale = 1.0f / sqrtf(power + 1e-10f);
@@ -870,10 +905,10 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                                     if (c == 2 && level > b->center) b->center = level;
                                 }
                             }
-                            v *= 0.85f;
+                            v *= 0.85f * smix.bed_gain;
                             if (f < extra_len) {
-                                v += extra[c][f];
-                                if (!center_ready && c < 2) v += 0.70710678f * extra[2][f];
+                                v += extra[c][f] * smix.dyn_gain;
+                                if (!center_ready && c < 2) v += 0.70710678f * extra[2][f] * smix.dyn_gain;
                             }
                             if (v > 0.98f || v < -0.98f) v = tanhf(v);
                             dst[f] = v;
@@ -896,12 +931,12 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                             float hp = 0.94f * (y1 + s - x1); /* ~480 Hz HPF */
                             x1 = s; y1 = hp;
                             float eff_height = g_is_headphones ? 0.0f : g_height_gain;
-                            dst[f] = hp * eff_height * 0.22f;
-                            if (f < extra_len) dst[f] = tanhf(dst[f] + extra[c][f]);
-                            if (has_top_refl) dst[f] = tanhf(dst[f] + top_refl[t][f]);
+                            dst[f] = hp * eff_height * 0.22f * smix.height_gain;
+                            if (f < extra_len) dst[f] = tanhf(dst[f] + extra[c][f] * smix.height_gain);
+                            if (has_top_refl) dst[f] = tanhf(dst[f] + top_refl[t][f] * smix.height_gain);
                         }
                         if (has_top_refl && maxc < frames) {
-                            for (f = maxc; f < frames; f++) dst[f] = tanhf(top_refl[t][f]);
+                            for (f = maxc; f < frames; f++) dst[f] = tanhf(top_refl[t][f] * smix.height_gain);
                         }
                         g_top_hpf_x1[t] = x1;
                         g_top_hpf_y1[t] = y1;
@@ -943,8 +978,8 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
             LONG wr = o->wr;
             LONG avail = wr - rd;
             if (!o->primed) {
-                /* A short clip may end before reaching the normal cushion. */
-                if (avail >= 960 || (avail > 0 && wr == o->waiting_wr)) {
+                /* 30ms (1440 samples) priming cleanly absorbs Miles 48-sample vs WASAPI 480-sample jitter! */
+                if (avail >= 1440 || (avail > 0 && wr == o->waiting_wr)) {
                     o->primed = 1;
                     o->need_fadein = 1;
                 } else {
@@ -981,31 +1016,39 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                     float r = hypotf(h, ty);
                     float az = h > 0.001f ? atan2f(tx, -tz) : o->azimuth;
                     float el = atan2f(ty, h);
+                    if (el > 0.0f) {
+                        el = el * smix.elevation_lift;
+                        if (el > 1.54f) el = 1.54f;
+                    }
                     if (!o->cur_init) {
                         o->azimuth = az; o->elevation = el; o->radius = r;
                         o->cur_sx = tx; o->cur_sy = ty; o->cur_sz = tz;
                         o->cur_init = 1;
                     } else {
-                        /* Spherical angular smoothing: crisp 25ms on headphones, 75ms on speakers */
+                        /* Live TurnSmoothingMs spherical smoothing in lockstep with the 7.1 bed! */
                         float dt = (float)frames / (float)g_sr;
-                        float tau = g_is_headphones ? 0.025f : 0.075f;
+                        float tau = (smix.turn_smooth_ms > 5.0f ? smix.turn_smooth_ms : 28.0f) * 0.001f;
                         float alpha = 1.0f - expf(-dt / tau);
                         float delta = remainderf(az - o->azimuth, 6.283185307f);
-                        float limit = (g_is_headphones ? 48.0f : 24.0f) * dt;
-                        o->azimuth += fminf(limit, fmaxf(-limit, delta * alpha));
+                        o->azimuth += delta * alpha;
                         o->elevation += (el - o->elevation) * alpha;
                         o->radius += (r - o->radius) * alpha;
                     }
-                    float plane = o->radius * cosf(o->elevation);
+                    float eff_r = g_is_headphones ? o->radius : 1.0f;
+                    float plane = eff_r * cosf(o->elevation);
                     o->cur_sx = plane * sinf(o->azimuth);
-                    o->cur_sy = o->radius * sinf(o->elevation);
+                    o->cur_sy = eff_r * sinf(o->elevation);
                     o->cur_sz = -plane * cosf(o->azimuth);
                     positioned = SUCCEEDED(ISpatialAudioObject_SetPosition(dyn_obj[i], o->cur_sx, o->cur_sy, o->cur_sz))
                                  && (g_is_headphones || o->cur_sy > 0.12f);
                 } else {
                     ISpatialAudioObject_SetPosition(dyn_obj[i], 0.0f, 0.0f, -2.5f);
                 }
-                if (FAILED(ISpatialAudioObject_SetVolume(dyn_obj[i], 1.0f))) positioned = 0;
+                {
+                    float dvol = smix.dyn_gain;
+                    if (dvol < 0.25f) dvol = 0.25f; else if (dvol > 1.99f) dvol = 1.99f;
+                    if (FAILED(ISpatialAudioObject_SetVolume(dyn_obj[i], dvol))) positioned = 0;
+                }
 
                 if (SUCCEEDED(ISpatialAudioObject_GetBuffer(dyn_obj[i], &buf, &blen)) && buf && blen >= frames * sizeof(float)) {
                     float *dst = (float *)buf;
@@ -1026,7 +1069,7 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                             dst[f] = lv;
                         }
                         o->last_s = lv;
-                        o->need_fadein = 1;
+                        if (copy == 0 && dyn_idle[i] >= 2) o->need_fadein = 1;
                     }
                     if (copy > 0 && generation[i] == o->generation) {
                         InterlockedExchange(&o->rd, rd + (LONG)copy);

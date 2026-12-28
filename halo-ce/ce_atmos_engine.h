@@ -13,6 +13,7 @@
 #include <spatialaudioclient.h>
 #include <cmath>
 #include <cstring>
+#include "../ray-audio/mcc_ray_audio.h"
 #include "../ray-audio/steam_hrtf.h"
 
 namespace ce_atmos {
@@ -107,6 +108,8 @@ public:
   volatile LONG stat_obj_active_peak = 0;
   volatile LONG stat_pushes = 0;
   volatile LONG stat_top_pushes = 0;
+  int (__cdecl *reverb_pull)(float *, float *, float *, float *, int) = nullptr;
+  void (__cdecl *mix_get)(MccSpeakerMix *) = nullptr;
   LogFn log = nullptr;
   HANDLE thread = nullptr;
   HANDLE init_ev = nullptr;
@@ -167,7 +170,7 @@ public:
   }
 
   // Mix an overflow elevated voice smoothly into the 4 static overhead speakers (TFL, TFR, TBL, TBR)
-  void push_top_overflow(const float *in, unsigned frames, float sx, float sz) {
+  void push_top_overflow(const float *in, unsigned frames, float sx, float sz, unsigned offset_frames = 0) {
     if (!active || !in || frames == 0 || !top_cs_init) return;
     float hlen = sqrtf(sx * sx + sz * sz);
     float nx = (hlen > 1e-4f) ? (sx / hlen) : 0.0f;
@@ -180,13 +183,13 @@ public:
     float g2 = sqrtf((1.0f - r) * (1.0f - f));// TopBackLeft
     float g3 = sqrtf(r * (1.0f - f));         // TopBackRight
 
-    EnterCriticalSection(&top_cs);
-    LONG base_wr = top_rd + 960; // align ~20ms ahead of reader so all overflow voices sum in sync!
+    if (!TryEnterCriticalSection(&top_cs)) return;
+    LONG base_wr = top_rd + 960 + (LONG)offset_frames; // align ~20ms ahead of reader + chunk offset so multi-block pushes never overlap!
     if (top_wr < base_wr) top_wr = base_wr;
     LONG w = base_wr;
     for (unsigned i = 0; i < frames; ++i) {
       unsigned idx = (unsigned)((w + (LONG)i) & RING_MASK) * 4;
-      float s = in[i] * 0.70f;
+      float s = in[i] * 0.55f;
       top_acc[idx + 0] += s * g0;
       top_acc[idx + 1] += s * g1;
       top_acc[idx + 2] += s * g2;
@@ -335,6 +338,9 @@ private:
         if (log) log("[Atmos] first tick: avail_dyn=%u frames=%u", (unsigned)avail_dyn, (unsigned)frames);
       }
 
+      MccSpeakerMix smix{ 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, is_headphones ? 22.0f : 28.0f };
+      if (mix_get) mix_get(&smix);
+
       // Drain 4-channel static overhead overflow bed (also keeps Atmos MAT locked ON 100% of the time)
       float *top_out[4]{};
       for (int k = 0; k < top_count; ++k) {
@@ -346,6 +352,9 @@ private:
           }
         }
       }
+      static float rev_q[4][2048];
+      bool has_rev = (top_count == 4 && reverb_pull && frames <= 2048 &&
+                      reverb_pull(rev_q[0], rev_q[1], rev_q[2], rev_q[3], (int)frames) != 0);
       EnterCriticalSection(&top_cs);
       LONG trd = top_rd;
       for (UINT32 f = 0; f < frames; ++f) {
@@ -353,7 +362,9 @@ private:
         for (int k = 0; k < top_count; ++k) {
           float v = top_acc[idx + k];
           top_acc[idx + k] = 0.0f;
-          if (v > 0.70f || v < -0.70f) v = 0.70f * tanhf(v / 0.70f);
+          if (has_rev) v += rev_q[k][f];
+          v *= smix.height_gain;
+          if (v > 0.78f || v < -0.78f) v = 0.78f * tanhf(v / 0.78f);
           if (top_out[k]) top_out[k][f] = v;
         }
       }
@@ -367,11 +378,12 @@ private:
         LONG wr = o.wr;
         LONG avail = wr - rd;
         if (!o.primed) {
-          if (avail >= 960) { o.primed = 1; o.need_fadein = 1; }
+          // 30ms (1440 samples) priming cleanly absorbs FMOD 512-sample vs WASAPI 480-sample jitter (0 underruns!)
+          if (avail >= 1440) { o.primed = 1; o.need_fadein = 1; }
           else avail = 0;
         }
         if (avail > (RING_FRAMES / 2)) {
-          rd = wr - 1920;
+          rd = wr - 2400;
           avail = wr - rd;
           o.need_fadein = 1;
         }
@@ -400,29 +412,38 @@ private:
             float r = hypotf(h, ty);
             float az = h > 0.001f ? atan2f(tx, -tz) : o.azimuth;
             float el = atan2f(ty, h);
+            if (el > 0.0f) {
+              el = el * smix.elevation_lift;
+              if (el > 1.54f) el = 1.54f;
+            }
             if (!o.cur_init) {
               o.azimuth = az; o.elevation = el; o.radius = r;
               o.cur_sx = tx; o.cur_sy = ty; o.cur_sz = tz;
               o.cur_init = 1;
             } else {
+              // Live TurnSmoothingMs spherical smoothing in lockstep with the 7.1 bed!
               float dt = (float)frames / 48000.0f;
-              float tau = is_headphones ? 0.025f : 0.075f;
+              float tau = (smix.turn_smooth_ms > 5.0f ? smix.turn_smooth_ms : 28.0f) * 0.001f;
               float alpha = 1.0f - expf(-dt / tau);
               float delta = remainderf(az - o.azimuth, 6.283185307f);
-              float limit = (is_headphones ? 48.0f : 24.0f) * dt;
-              o.azimuth += fminf(limit, fmaxf(-limit, delta * alpha));
+              o.azimuth += delta * alpha;
               o.elevation += (el - o.elevation) * alpha;
               o.radius += (r - o.radius) * alpha;
             }
-            float plane = o.radius * cosf(o.elevation);
+            // Home Theater: keep dynamic objects on unit sphere (radius=1.0) so Windows Spatial Audio's
+            // 1/r distance law does NOT double-attenuate voices already attenuated by the game engine!
+            float eff_r = is_headphones ? o.radius : 1.0f;
+            float plane = eff_r * cosf(o.elevation);
             o.cur_sx = plane * sinf(o.azimuth);
-            o.cur_sy = o.radius * sinf(o.elevation);
+            o.cur_sy = eff_r * sinf(o.elevation);
             o.cur_sz = -plane * cosf(o.azimuth);
             dyn_obj[i]->SetPosition(o.cur_sx, o.cur_sy, o.cur_sz);
           } else {
             dyn_obj[i]->SetPosition(0.0f, 1.0f, -1.0f);
           }
-          dyn_obj[i]->SetVolume(1.0f);
+          float dvol = smix.dyn_gain;
+          if (dvol < 0.25f) dvol = 0.25f; else if (dvol > 1.99f) dvol = 1.99f;
+          dyn_obj[i]->SetVolume(dvol);
 
           if (SUCCEEDED(dyn_obj[i]->GetBuffer(&buf, &blen)) && buf) {
             float *dst = reinterpret_cast<float *>(buf);
@@ -436,9 +457,9 @@ private:
             if (copy > 0) o.last_s = dst[copy - 1];
             if (copy < frames) {
               float lv = o.last_s;
-              for (UINT32 f = copy; f < frames; ++f) { lv *= 0.85f; dst[f] = lv; }
+              for (UINT32 f = copy; f < frames; ++f) { lv *= 0.92f; dst[f] = lv; }
               o.last_s = lv;
-              o.need_fadein = 1;
+              if (copy == 0 && dyn_idle[i] >= 2) o.need_fadein = 1;
             }
           }
           if (copy > 0) InterlockedExchange(&o.rd, rd + (LONG)copy);

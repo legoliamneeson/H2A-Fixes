@@ -216,6 +216,7 @@ struct Run {
           AkSoundPosition src{};
           if (position(eid, src) == AK_Success) {
             g_ray.update_voice(eid, MCC_GAME_HALO4, src.Position.X, src.Position.Y, src.Position.Z, &slot.ray_params);
+            slot.last_ray_ms.store(GetTickCount(), std::memory_order_relaxed);
           }
         }
       }
@@ -381,6 +382,8 @@ DWORD WINAPI worker_proc(LPVOID) {
     if (mcc_ray_load_api(&g_ray, dir)) {
       g_ray.init(MCC_GAME_HALO4, nullptr);
       h4fx::rayApi = &g_ray;
+      h4mix::reverbPull = g_ray.reverb_pull_quad;
+      h4mix::mixGet = (void (__cdecl *)(void *))g_ray.get_speaker_mix;
       wcsncpy_s(h4fx::shDir, dir, _TRUNCATE);
       wchar_t ini_p[MAX_PATH]{};
       _snwprintf_s(ini_p, MAX_PATH, _TRUNCATE, L"%s\\MCCSpatialAudio.ini", dir);
@@ -410,7 +413,7 @@ DWORD WINAPI worker_proc(LPVOID) {
 }
 #endif
 } // namespace
-BOOL WINAPI DllMain(HMODULE self, DWORD reason, LPVOID) {
+BOOL WINAPI DllMain(HMODULE self, DWORD reason, LPVOID reserved) {
   if (reason == DLL_PROCESS_ATTACH) {
     DisableThreadLibraryCalls(self);
     DWORD n = GetModuleFileNameW(self, path, MAX_PATH);
@@ -433,7 +436,7 @@ BOOL WINAPI DllMain(HMODULE self, DWORD reason, LPVOID) {
     reshade::unregister_addon(self);
 #else
     g_stop.store(true);
-    if (g_worker) {
+    if (!reserved && g_worker) {
       WaitForSingleObject(g_worker, 500);
       CloseHandle(g_worker);
       g_worker = nullptr;

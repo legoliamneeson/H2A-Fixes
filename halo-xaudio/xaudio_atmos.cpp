@@ -417,7 +417,11 @@ public:
         mcc_ray_dsp_process(&ray_dsp, buf, (int)frames, (int)ch, (int)sample_rate, &neutral, nullptr);
       } else {
         float rvol = clampf(ve_ray->vol, 0.0f, 1.0f);
-        bool want_refl = (sample_rate == 48000 && rvol >= 0.08f && ve_ray->ray_params.ceiling_refl_gain > 0.02f);
+        // Only send per-voice early reflections to SteamHRTF; in Home Theater/Headphones Atmos mode
+        // the shared Valve Steam Audio 1st-Order Ambisonic Room Reverb Bus handles overhead reflections
+        // cleanly on the WASAPI clock with zero top_bed contention or stuttering!
+        bool want_refl = (sample_rate == 48000 && rvol >= 0.12f && ve_ray->ray_params.ceiling_refl_gain > 0.08f &&
+                          g_ray.hrtf_active && g_ray.hrtf_active() && g_ray.hrtf_mix_top_refl);
         float rbuf[512];
         UINT32 roff = 0;
         while (roff < frames) {
@@ -427,15 +431,23 @@ public:
                                           &ve_ray->ray_params, want_refl ? rbuf : nullptr);
           if (want_refl && got_r) {
             for (UINT32 k = 0; k < rblk; ++k) {
-              float rv = rbuf[k] * rvol * 0.18f;
-              if (rv > 0.30f || rv < -0.30f) rv = 0.30f * tanhf(rv / 0.30f);
+              float rv = rbuf[k] * rvol * 0.15f;
+              if (rv > 0.20f || rv < -0.20f) rv = 0.20f * tanhf(rv / 0.20f);
               rbuf[k] = rv;
             }
-            if (g_ray.hrtf_active && g_ray.hrtf_active() && g_ray.hrtf_mix_top_refl) {
-              g_ray.hrtf_mix_top_refl(rbuf, (int)rblk, ve_ray->sx, ve_ray->sz);
+            g_ray.hrtf_mix_top_refl(rbuf, (int)rblk, ve_ray->ray_params.ceiling_refl_dir[0], ve_ray->ray_params.ceiling_refl_dir[2]);
+          }
+          // Feed clean post-occlusion mono into the shared Valve Steam Audio Ambisonic Room Reverb Bus!
+          if (sample_rate == 48000 && g_ray.reverb_push && rvol >= 0.04f) {
+            float rev_in[512];
+            if (ch == 1) {
+              memcpy(rev_in, buf + (size_t)roff, (size_t)rblk * sizeof(float));
             } else {
-              g_renderer.push_top_overflow(rbuf, rblk, ve_ray->sx, ve_ray->sz);
+              for (UINT32 k = 0; k < rblk; ++k) {
+                rev_in[k] = 0.5f * (buf[(size_t)(roff + k) * (size_t)ch] + buf[(size_t)(roff + k) * (size_t)ch + 1]);
+              }
             }
+            g_ray.reverb_push(rev_in, (int)rblk, rvol * 0.45f);
           }
           roff += rblk;
         }
@@ -505,12 +517,13 @@ public:
 
     InterlockedIncrement(&g_tap_cnt);
     bool is_sh = (g_renderer.output_mode == ce_atmos::MODE_STEAM_HRTF);
-    float eb = clampf((sy - 0.25f) / 0.75f, 0.0f, 1.0f);
-    float tgt = vol * wmix * (is_sh ? 0.58f : (1.05f + 0.45f * eb));
-    if (tgt > (is_sh ? 0.55f : 0.78f)) tgt = is_sh ? 0.55f : 0.78f;
+    float eb = clampf((sy - 0.35f) / 0.65f, 0.0f, 1.0f);
+    float tgt = vol * wmix * (is_sh ? 0.58f : (1.10f + 0.45f * eb));
+    if (tgt > (is_sh ? 0.55f : 0.90f)) tgt = is_sh ? 0.55f : 0.90f;
     bool ready_for_pull = use_top_bed || g_renderer.is_primed(slot);
     // In SteamHRTF mode, NEVER mute ear-level dry (zero cutouts!), only pull elevated voices (sy > 0.08)
-    float dry_pull = use_top_bed ? 0.30f : ((is_sh && sy <= 0.08f) ? 0.0f : 0.55f);
+    // In Home Theater, use a subtle 0.30 dry pull (0.15 on overflow) so voices NEVER chop or cut out!
+    float dry_pull = use_top_bed ? 0.15f : ((is_sh && sy <= 0.08f) ? 0.0f : 0.30f);
     float tgt_dry = ready_for_pull ? (1.0f - wmix * dry_pull) : 1.0f;
 
     float cg = cur_gain;
@@ -530,15 +543,15 @@ public:
           mono *= inv_ch;
           float am = fabsf(mono);
           if (am > in_peak) in_peak = am;
-          cg += (tgt - cg) * 0.004f;
-          cd += (tgt_dry - cd) * 0.004f;
+          cg += (tgt - cg) * 0.0012f;
+          cd += (tgt_dry - cd) * 0.0012f;
           for (UINT32 c = 0; c < ch; ++c) s[c] *= cd;
           float out = mono * cg;
           if (out > 0.70f || out < -0.70f) out = 0.70f * tanhf(out / 0.70f);
           tmp[k] = out;
         }
         if (slot >= 0) g_renderer.push_obj(slot, tmp, blk, sx, sy, sz);
-        else           g_renderer.push_top_overflow(tmp, blk, sx, sz);
+        else           g_renderer.push_top_overflow(tmp, blk, sx, sz, off);
         off += blk;
       }
     } else {
@@ -715,9 +728,9 @@ static HRESULT STDMETHODCALLTYPE hk_set_matrix(void *self, void *dest, uint32_t 
           m4[0] *= inv4; m4[1] *= inv4; m4[2] *= inv4; m4[3] *= inv4;
 
           int best = -1;
-          // Strict 0.985 dot threshold prevents 2D music/UI/ambient stereo matrices from EVER falsely
-          // matching a 3D X3DAudio entry (fixes music/sound fading to 0 and random cutouts!)
-          float best_dot = 0.94f;
+          // Strict 0.985 dot threshold prevents 2D first-person gunshots, music, and UI matrices from
+          // EVER falsely matching a 3D X3DAudio entry (fixes Reach 1st-person gunshots & random cutouts!)
+          float best_dot = 0.985f;
           for (int k = 0; k < tl_cnt; ++k) {
             if (!tl_batch[k].valid) continue;
             float dot = m4[0]*tl_batch[k].sig4[0] + m4[1]*tl_batch[k].sig4[1] +
@@ -740,16 +753,16 @@ static HRESULT STDMETHODCALLTYPE hk_set_matrix(void *self, void *dest, uint32_t 
             float vv = ve->voice_vol;
             float real_vol = (vv > 0.0005f) ? clampf(sqrtf(vv) * mat_norm * 0.85f, 0.0f, 1.0f) : 0.0f;
 
-            // Strict 3D match (best_dot > 0.992) and finite gameplay range (0.05..80 m):
-            // Near-player FP gunshots (<2.5m) stay 100% unoccluded inside MCCRayAudio while
-            // still generating real raytraced overhead ceiling reflections in corridors/caves!
+            // Only raytrace genuinely world-space 3D voices (>= 1.8m away) so 1st-person weapon shots,
+            // reloads, melee, and player footsteps in Halo 3/ODST/Reach are NEVER occluded or chopped!
             ve->sx = b.sx; ve->sz = b.sz;
             ve->vol = real_vol;
-            if (g_ray.update_voice && best_dot > 0.992f && dist >= 0.05f && dist <= 80.0f && real_vol >= 0.03f) {
+            if (g_ray.update_voice && dist >= 1.8f && dist <= 90.0f && real_vol >= 0.01f) {
               ve->last_ray_ms = GetTickCount();
               g_ray.update_voice((uint64_t)(uintptr_t)self, g_ray_game_id, b.ex, b.ey, b.ez, &ve->ray_params);
-            } else {
+            } else if (dist < 1.8f) {
               ve->ray_params.valid = 0;
+              ve->last_ray_ms = 0;
             }
 
             // Synchronous inline per-source SteamHRTF: route ALL 3D voices (every elevation: front/back/below/above)
@@ -777,15 +790,15 @@ static HRESULT STDMETHODCALLTYPE hk_set_matrix(void *self, void *dest, uint32_t 
               if (g_slots[i].voice == self && g_slots[i].active) { existing = i; break; }
             }
 
-            // In SteamHRTF mode, route ALL 3D voices at every elevation on top of the 7.1 Virtual Surround bed
-            // (identical to Halo 2: zero ear-level dry muting = zero cutouts, pinpoint 360 MIT KEMAR HRTF!).
+            // Home Theater: only lift genuinely elevated sounds (py > 0.22 = ~13 deg; exit < 0.14)
+            // so ear-level horizontal gunshots & dialogue keep 100% razor-sharp native 7.1 directionality!
             bool is_sh = (g_renderer.output_mode == ce_atmos::MODE_STEAM_HRTF);
             bool elev_ok = is_sh ||
-                ((existing < 0 && !ve->elev_active && py > 0.08f) || ((existing >= 0 || ve->elev_active) && py > 0.02f));
-            if (dist > 1.8f && dist < 150.0f && real_vol >= 0.02f && elev_ok) {
+                ((existing < 0 && !ve->elev_active && py > 0.22f) || ((existing >= 0 || ve->elev_active) && py > 0.14f));
+            if (dist > 1.8f && dist < 120.0f && real_vol >= 0.03f && elev_ok) {
               float wet_mix = 1.0f;
               if (!is_sh) {
-                float wt = clampf((py - 0.04f) / 0.38f, 0.0f, 1.0f);
+                float wt = clampf((py - 0.14f) / 0.44f, 0.0f, 1.0f);
                 wet_mix = wt * wt * (3.0f - 2.0f * wt);
               }
               DWORD now = GetTickCount();
@@ -796,7 +809,7 @@ static HRESULT STDMETHODCALLTYPE hk_set_matrix(void *self, void *dest, uint32_t 
               ve->miss_cnt = 0;
               ve->elev_active = 1;
 
-              bool want_dyn = (dist < 35.0f || real_vol >= 0.04f);
+              bool want_dyn = (dist < 45.0f && real_vol >= 0.04f);
               if (existing >= 0) {
                 g_slots[existing].sx = b.sx;
                 g_slots[existing].sy = b.sy;
@@ -806,10 +819,12 @@ static HRESULT STDMETHODCALLTYPE hk_set_matrix(void *self, void *dest, uint32_t 
                 g_slots[existing].last_ms = now;
                 g_slots[existing].miss_cnt = 0;
               } else if (want_dyn) {
+                // NEVER steal an active playing slot mid-sound (prevents choppy cut-outs!);
+                // if all 20 dynamic slots are busy, let this voice route seamlessly via top_bed!
                 EnterCriticalSection(&g_slot_cs);
                 int slot = -1;
                 for (int i = 0; i < maxd; ++i) {
-                  if (!g_slots[i].active || (now - g_slots[i].last_ms > 500)) {
+                  if (!g_slots[i].active || (now - g_slots[i].last_ms > 400)) {
                     slot = i;
                     break;
                   }
@@ -959,6 +974,8 @@ static HRESULT STDMETHODCALLTYPE hk_create_src(void *self, void **ppVoice, const
       tap->Release(); // XAudio2 voice holds its own ref now
       register_voice(*ppVoice);
       hook_voice_vtbl(*ppVoice);
+      g_renderer.reverb_pull = g_ray.reverb_pull_quad;
+      g_renderer.mix_get = g_ray.get_speaker_mix;
       g_renderer.start(logf);
       if (InterlockedIncrement(&g_src_logs) <= 10) {
         logf("[VOICE+TAP] caller=%s voice=%p tag=0x%x ch=%u rate=%lu bits=%u",
@@ -1065,20 +1082,22 @@ static void __cdecl hk_x3d_redist(const void *inst, const X3DListener *lis, cons
   float len = sqrtf(px*px + py*py + pz*pz);
   if (len > 1e-5f) { px /= len; py /= len; pz /= len; }
 
+  // Home Theater: map genuinely elevated sounds (py > 0.14) cleanly onto upper-hemisphere unit sphere
+  // (y = 0.42..0.98, radius = 1.0) so physical overhead speakers fire loud & clear without 1/r attenuation!
   float sy = g_renderer.is_headphones ? py : 0.0f;
   float sx = px, sz = pz;
-  if (!g_renderer.is_headphones && py > 0.05f) {
-    float t = clampf((py - 0.05f) / 0.55f, 0.0f, 1.0f);
-    float dome_y = powf(t, 0.58f) * 0.96f;
-    float dome_h = sqrtf(1.0f - dome_y * dome_y);
+  if (!g_renderer.is_headphones && py > 0.14f) {
+    float t = clampf((py - 0.14f) / 0.56f, 0.0f, 1.0f);
+    float dome_y = 0.42f + 0.56f * powf(t, 0.72f);
+    float dome_h = sqrtf(fmaxf(0.0f, 1.0f - dome_y * dome_y));
     float hlen = sqrtf(px*px + pz*pz);
     if (hlen > 1e-5f) { sx = (px / hlen) * dome_h; sz = (pz / hlen) * dome_h; }
     else { sx = 0.0f; sz = 0.0f; }
     sy = dome_y;
   }
   float rad = g_renderer.is_headphones
-    ? (0.45f + 1.0f * clampf(dist / 25.0f, 0.0f, 1.0f))
-    : (1.0f + 0.8f * clampf(dist / 25.0f, 0.0f, 1.0f));
+    ? (0.45f + 0.90f * clampf(dist / 25.0f, 0.0f, 1.0f))
+    : 1.0f;
   sx *= rad; sy *= rad; sz *= rad;
 
   uint32_t dstCh = dsp->DstChannelCount;
@@ -1205,7 +1224,7 @@ static DWORD WINAPI worker_proc(LPVOID) {
 
 } // namespace
 
-BOOL WINAPI DllMain(HMODULE self, DWORD reason, LPVOID) {
+BOOL WINAPI DllMain(HMODULE self, DWORD reason, LPVOID reserved) {
   if (reason == DLL_PROCESS_ATTACH) {
     DisableThreadLibraryCalls(self);
     InitializeCriticalSection(&g_log_cs);
@@ -1222,8 +1241,8 @@ BOOL WINAPI DllMain(HMODULE self, DWORD reason, LPVOID) {
     g_worker = CreateThread(nullptr, 0, worker_proc, nullptr, 0, nullptr);
   } else if (reason == DLL_PROCESS_DETACH) {
     g_stop.store(true);
-    if (g_worker) { WaitForSingleObject(g_worker, 1000); CloseHandle(g_worker); }
-    if (g_log) { fclose(g_log); g_log = nullptr; }
+    if (!reserved && g_worker) { WaitForSingleObject(g_worker, 1000); CloseHandle(g_worker); }
+    if (!reserved && g_log) { fclose(g_log); g_log = nullptr; }
   }
   return TRUE;
 }

@@ -2,17 +2,26 @@
 #include "../shared/stream.h"
 #include "redirect.h"
 namespace h4mix {
+struct H4SpeakerMix {
+  float dyn_gain = 1.f;
+  float height_gain = 1.f;
+  float bed_gain = 1.f;
+  float directionality = 1.f;
+  float elevation_lift = 1.f;
+  float turn_smooth_ms = 28.f;
+};
 // Keep the voice send unchanged. On Home Theater, apply gentle elevation lift
 // for up-firing drivers; on Dolby Atmos for Headphones, preserve natural angles.
-inline float renderElevation(float radians, bool strong, bool headphones = false) {
+inline float renderElevation(float radians, bool strong, bool headphones = false, float lift_mult = 1.f) {
   if (headphones)
-    return std::clamp(radians, -1.55f, 1.55f);
-  return std::clamp((strong ? 1.95f : 1.65f) * radians, 0.f, 1.55f);
+    return std::clamp(radians * lift_mult, -1.55f, 1.55f);
+  return std::clamp((strong ? 1.95f : 1.65f) * radians * lift_mult, 0.f, 1.55f);
 }
 inline float audio[maxVoices][2048];
 struct Reader {
   struct Track {
     uint64_t id;
+    float az, el;
     mcc::Point position;
     bool partial;
     uint64_t primed, partialAt;
@@ -22,6 +31,9 @@ struct Reader {
   int pull(mcc::Voice *voices, unsigned frames, ULONGLONG now) {
     if (!frames || frames > 2048)
       throw E_INVALIDARG;
+    H4SpeakerMix smix{};
+    smix.turn_smooth_ms = headphones ? 22.f : 28.f;
+    if (mixGet) mixGet(&smix);
     int count = 0;
     for (unsigned i = 0; i < maxVoices; ++i) {
       auto &q = queues[i];
@@ -59,20 +71,25 @@ struct Reader {
         }
         t.primed = 0;
         id = p.instance;
-        const float e = renderElevation(p.ray.elevation, stats.strong.load(), headphones);
+        const float e = renderElevation(p.ray.elevation, stats.strong.load(), headphones, smix.elevation_lift);
         const auto angle = p.ray.azimuth;
-        mcc::Point target{std::sin(angle) * std::cos(e), std::sin(e),
-                          -std::cos(angle) * std::cos(e)};
-        if (t.id != id)
-          t = {id, target, false};
-        else {
-          float blend = 1 - std::exp(-float(frames) / (headphones ? 1200.f : 3800.f));
-          t.position.x += (target.x - t.position.x) * blend;
-          t.position.y += (target.y - t.position.y) * blend;
-          t.position.z += (target.z - t.position.z) * blend;
+        if (t.id != id) {
+          t = {id, angle, e, {std::sin(angle) * std::cos(e), std::sin(e), -std::cos(angle) * std::cos(e)}, false};
+        } else {
+          // Live TurnSmoothingMs spherical smoothing — never cuts through the head on fast turns!
+          float tau_samp = std::max(480.f, smix.turn_smooth_ms * 48.f);
+          float blend = 1.f - std::exp(-float(frames) / tau_samp);
+          float d_az = std::remainder(angle - t.az, 6.283185307f);
+          t.az += d_az * blend;
+          t.el += (e - t.el) * blend;
+          t.position = {std::sin(t.az) * std::cos(t.el), std::sin(t.el), -std::cos(t.az) * std::cos(t.el)};
         }
         auto n = std::min(frames - filled, p.count - q.cursor);
-        std::copy_n(p.samples + q.cursor, n, dst + filled);
+        for (unsigned k = 0; k < n; ++k) {
+          float s = p.samples[q.cursor + k] * smix.dyn_gain;
+          if (s > 0.95f || s < -0.95f) s = 0.95f * std::tanh(s / 0.95f);
+          dst[filled + k] = s;
+        }
         filled += n;
         q.cursor += n;
         if (q.cursor == p.count) {
@@ -131,7 +148,27 @@ inline void render(unsigned generation) {
       received = reader.pull(v, n, GetTickCount64());
       return int(received);
     }, [](float *t0, float *t1, float *t2, float *t3, UINT32 n) {
-      return topRefl.pull(t0, t1, t2, t3, n);
+      bool a = topRefl.pull(t0, t1, t2, t3, n);
+      H4SpeakerMix smix{};
+      if (mixGet) mixGet(&smix);
+      if (reverbPull && n <= 2048) {
+        static float rq[4][2048];
+        if (reverbPull(rq[0], rq[1], rq[2], rq[3], int(n))) {
+          for (UINT32 k = 0; k < n; ++k) {
+            t0[k] = (t0[k] + rq[0][k]) * smix.height_gain;
+            t1[k] = (t1[k] + rq[1][k]) * smix.height_gain;
+            t2[k] = (t2[k] + rq[2][k]) * smix.height_gain;
+            t3[k] = (t3[k] + rq[3][k]) * smix.height_gain;
+          }
+          a = true;
+        }
+      } else if (a && smix.height_gain != 1.f) {
+        for (UINT32 k = 0; k < n; ++k) {
+          t0[k] *= smix.height_gain; t1[k] *= smix.height_gain;
+          t2[k] *= smix.height_gain; t3[k] *= smix.height_gain;
+        }
+      }
+      return a;
     });
     if (stream.topOnly && stream.topSignal) ++topBlocks;
     if (!stream.topOnly && received > unsigned(stream.active))

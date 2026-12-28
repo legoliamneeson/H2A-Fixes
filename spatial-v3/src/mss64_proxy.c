@@ -683,6 +683,18 @@ S32 Hook_AIL_startup(void)
     S32 r = o_AIL_startup();
     logf_raw("  -> %d", r);
     if (r && cfg.spatial_atmos) atmos_tap_register();
+    if (r && !g_ray.module) {
+        wchar_t wdir[MAX_PATH] = {0};
+        wchar_t wray[MAX_PATH] = {0};
+        MultiByteToWideChar(CP_ACP, 0, g_dir, -1, wdir, MAX_PATH);
+        _snwprintf(wray, MAX_PATH - 1, L"%s..\\MCC\\Binaries\\Win64", wdir);
+        if (mcc_ray_load_api(&g_ray, wray) || mcc_ray_load_api(&g_ray, wdir)) {
+            g_ray.init(MCC_GAME_HALO2, NULL);
+            if (g_ray.reverb_pull_quad) atmos_set_reverb_pull(g_ray.reverb_pull_quad);
+            if (g_ray.get_speaker_mix)  atmos_set_mix_get((void (__cdecl *)(void *))g_ray.get_speaker_mix);
+            logf_raw("  [ok] MCCRayAudio.dll connected for Halo 2 raytraced audio");
+        }
+    }
     return r;
 }
 
@@ -904,6 +916,7 @@ void Hook_AIL_set_room_type(HDIGDRIVER dig, S32 bus, S32 room)
 /* per-sample spatial hooks (hot paths: keep cheap)                    */
 /* ------------------------------------------------------------------ */
 static void h2_register_sample_driver(HSAMPLE s, HDIGDRIVER dig);
+static SINTa g_tap_prov;
 
 HSAMPLE Hook_AIL_allocate_sample_handle(HDIGDRIVER dig)
 {
@@ -1306,13 +1319,18 @@ static void AtmosTap_sample_process(void *state_ptr, const short *src, short *ds
                 int got_r = mcc_ray_dsp_process(&g_h2_ray_dsp[slot], raw_f, (int)blk, 1, 48000,
                                                 &g_h2_slots[slot].ray_params, want_refl ? rbuf : NULL);
                 if (want_refl && got_r) {
-                    float rscale = live_vol * dsb_v * 0.22f;
+                    float rscale = live_vol * dsb_v * 0.20f;
                     for (k = 0; k < blk; k++) {
                         float rv = rbuf[k] * rscale;
-                        if (rv > 0.30f || rv < -0.30f) rv = 0.30f * tanhf(rv / 0.30f);
+                        if (rv > 0.25f || rv < -0.25f) rv = 0.25f * tanhf(rv / 0.25f);
                         rbuf[k] = rv;
                     }
-                    atmos_push_ray_refl(rbuf, (unsigned)blk, sx, sz);
+                    atmos_push_ray_refl(rbuf, (unsigned)blk,
+                                        g_h2_slots[slot].ray_params.ceiling_refl_dir[0],
+                                        g_h2_slots[slot].ray_params.ceiling_refl_dir[2]);
+                }
+                if (g_ray.reverb_push && live_vol >= 0.05f) {
+                    g_ray.reverb_push(raw_f, (int)blk, live_vol * dsb_v * 0.45f);
                 }
             } else {
                 MccRayVoiceParams neutral;
@@ -1461,9 +1479,10 @@ S32 Hook_AIL_calculate_3D_channel_levels(
                                     (uint64_t)(uint32_t)(int)(ez * 2.0f) ^ 0x48320001ULL;
                     g_ray.set_listener(MCC_GAME_HALO2, wpos[0], wpos[1], wpos[2],
                                        wfwd[0], wfwd[1], wfwd[2], wup[0], wup[1], wup[2]);
-                    /* Allow near-player FP gunshots (>= 0.05m) so they get raytraced overhead reflections while
-                       staying 100% unoccluded (< 2.5m guard in mcc_ray_audio.cpp). Center dialogue stays protected. */
-                    if (dist >= 0.05f && levels[2] < 0.18f) {
+                    /* Raytrace world-space 3D voices (>= 1.5m away) and skip pure center 2D dialogue/UI
+                       so 1st-person weapons, grenades, and center speech stay 100% untouched! */
+                    int pure_center_2d = (levels[2] > 0.45f && (levels[0] + levels[1] + levels[4] + levels[5]) < 0.15f);
+                    if (dist >= 1.5f && !pure_center_2d) {
                         g_ray.update_voice(vkey, MCC_GAME_HALO2, ex, ey, ez, &rp);
                     }
                 }
@@ -1616,11 +1635,10 @@ void Hook_AIL_set_sample_channel_levels(HSAMPLE s, const S32 *src, const S32 *ds
             if (best_h >= 0 || use_center) {
                 Calc3dHist front = {.sz = -1.0f};
                 Calc3dHist *h = use_center ? &front : &g_3d_hist[best_h];
+                int elevated = h->sy > 0.12f;
                 int slot = existing_slot, free_slot = -1, quiet_slot = -1;
                 float eff_sv = (h->sy > 0.30f) ? (sv * 1.4f) : sv;
                 float quiet_vol = eff_sv * 0.5f;
-
-                int elevated = h->sy > 0.12f;
                 if (slot < 0) {
                     /* Reserve the final third for new height cues. Existing voices
                        can move through either region without changing slots. */
@@ -1657,16 +1675,10 @@ void Hook_AIL_set_sample_channel_levels(HSAMPLE s, const S32 *src, const S32 *ds
                         atmos_reset_obj(slot);
                     }
                     if (!g_h2_slots[slot].tap_attached) {
-                        /* Leave the game's existing effects and already-playing short bursts (like the
-                           first grenade throw) alone so Miles never resets their filter chain mid-sound! */
-                        ORIG(U32, AIL_sample_status, (HSAMPLE));
+                        /* Leave the game's own stage-8 effects alone; attach AtmosTap to mono 3D voices
+                           (including already-playing repeating environmental loops & NPCs). */
                         SINTa provider = o_AIL_sample_processor(s, 8);
                         if (!provider) {
-                            if (o_AIL_sample_status && o_AIL_sample_status(s) == 4 /* SMP_PLAYING */) {
-                                g_h2_slots[slot].active = 0;
-                                o_AIL_set_sample_channel_levels(s, src, dst, lv, n);
-                                return;
-                            }
                             o_AIL_set_sample_processor(s, 8, g_tap_prov);
                             provider = o_AIL_sample_processor(s, 8);
                         }
@@ -1774,16 +1786,6 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         AddVectoredExceptionHandler(1, crash_handler);
         logf_raw("mss64 spatial proxy v3.12 loaded from %s (tweaks %s)", g_dir, cfg.enabled ? "ENABLED" : "disabled");
         {
-            wchar_t wdir[MAX_PATH] = {0};
-            wchar_t wray[MAX_PATH] = {0};
-            MultiByteToWideChar(CP_ACP, 0, g_dir, -1, wdir, MAX_PATH);
-            _snwprintf(wray, MAX_PATH - 1, L"%s..\\MCC\\Binaries\\Win64", wdir);
-            if (mcc_ray_load_api(&g_ray, wray) || mcc_ray_load_api(&g_ray, wdir)) {
-                g_ray.init(MCC_GAME_HALO2, NULL);
-                logf_raw("  [ok] MCCRayAudio.dll connected for Halo 2 raytraced audio");
-            }
-        }
-        {
             char exe[MAX_PATH] = "?";
             GetModuleFileNameA(NULL, exe, MAX_PATH);
             HMODULE o = GetModuleHandleA("mss64_orig.dll");
@@ -1804,9 +1806,11 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
                  cfg.master_reverb_wet_scale, cfg.sample_reverb_wet_scale, cfg.reverb_decay_scale,
                  cfg.room_type, cfg.limiter, cfg.mixer_channels, cfg.level_ramp_samples, cfg.resampling_tolerance);
     } else if (reason == DLL_PROCESS_DETACH) {
-        atmos_stop();
-        if (!InterlockedExchange(&g_summary_written, 1)) write_summary("process exit");
-        if (g_logfile != INVALID_HANDLE_VALUE) CloseHandle(g_logfile);
+        if (!reserved) {
+            atmos_stop();
+            if (!InterlockedExchange(&g_summary_written, 1)) write_summary("process exit");
+            if (g_logfile != INVALID_HANDLE_VALUE) CloseHandle(g_logfile);
+        }
     }
     return TRUE;
 }

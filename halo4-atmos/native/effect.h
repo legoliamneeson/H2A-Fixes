@@ -44,6 +44,7 @@ struct Params final : AK::IAkPluginParam {
 struct Slot {
   std::atomic<bool> held{false};
   std::atomic<uint64_t> emitter_id{0};
+  std::atomic<DWORD> last_ray_ms{0};
   MccRayVoiceParams ray_params{};
 #ifndef H4_SPATIAL
   VoiceTap tap;
@@ -238,15 +239,27 @@ struct Effect final : AK::IAkInPlaceEffectPlugin {
       ++h4mix::stats.stereo;
     if (sink) {
       sink->emitter_id.store(context->GetGameObjectID(), std::memory_order_relaxed);
-      MccRayVoiceParams rp = sink->ray_params;
-      bool want_refl = (rp.valid && rate == 48000 && rp.ceiling_refl_gain > 0.02f);
+      // Protect Halo 4 authored 1st-person/UI voices, wide stereo environmental beds (ch==2),
+      // and persistent level-start ambient loops (playingID < 32 or distance > 45m) from
+      // point-ray wall occlusion so Requiem/level environmental ambience NEVER cuts out!
+      const AkPlayingID pid = context->GetPlayingID();
+      const bool allow_ray = !authored && b->NumChannels() == 1 && pid >= 32 && pair.Distance() <= 45.f &&
+                             (GetTickCount() - sink->last_ray_ms.load(std::memory_order_relaxed) < 250);
+      MccRayVoiceParams rp{};
+      if (allow_ray && sink->ray_params.valid) {
+        rp = sink->ray_params;
+      } else {
+        rp.valid = 0;
+        rp.eq_low = rp.eq_mid = rp.eq_high = rp.occlusion = 1.0f;
+      }
+      bool want_refl = (rp.valid && rate == 48000 && rp.ceiling_refl_gain > 0.03f);
       float rbuf[512];
       float stereo_tmp[512 * 2];
       unsigned n_tot = b->uValidFrames;
       int ch = int(b->NumChannels());
       float *ch0 = b->GetChannel(0);
       float *ch1 = (ch == 2) ? b->GetChannel(1) : nullptr;
-      float rscale = 0.24f / (1.0f + 0.08f * std::max(0.f, pair.Distance()));
+      float rscale = 0.22f / (1.0f + 0.08f * std::max(0.f, pair.Distance()));
       float sx = std::sin(pair.Azimuth());
       float sz = -std::cos(pair.Azimuth());
       for (unsigned off = 0; off < n_tot; ) {
@@ -268,7 +281,7 @@ struct Effect final : AK::IAkInPlaceEffectPlugin {
         if (want_refl && got_r) {
           for (unsigned k = 0; k < blk; ++k) {
             float rv = rbuf[k] * rscale;
-            if (rv > 0.28f || rv < -0.28f) rv = 0.28f * std::tanh(rv / 0.28f);
+            if (rv > 0.26f || rv < -0.26f) rv = 0.26f * std::tanh(rv / 0.26f);
             rbuf[k] = rv;
           }
           if (rayApi && rayApi->hrtf_active && rayApi->hrtf_active() && rayApi->hrtf_mix_top_refl) {
@@ -276,6 +289,13 @@ struct Effect final : AK::IAkInPlaceEffectPlugin {
           } else {
             h4mix::topRefl.push(rbuf, blk, sx, sz);
           }
+        }
+        if (allow_ray && rate == 48000 && rayApi && rayApi->reverb_push) {
+          float rev_in[512];
+          for (unsigned k = 0; k < blk; ++k) {
+            rev_in[k] = ch1 ? 0.5f * (ch0[off + k] + ch1[off + k]) : ch0[off + k];
+          }
+          rayApi->reverb_push(rev_in, int(blk), 0.35f / (1.0f + 0.08f * std::max(0.f, pair.Distance())));
         }
         off += blk;
       }

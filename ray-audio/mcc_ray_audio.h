@@ -49,6 +49,15 @@ typedef int  (__cdecl *pfn_mcc_ray_update_voice)(
 typedef void (__cdecl *pfn_mcc_ray_remove_voice)(uint64_t voice_key);
 typedef int  (__cdecl *pfn_mcc_ray_is_active)(void);
 
+typedef struct MccSpeakerMix {
+    float dyn_gain;       /* linear gain from DynamicObjectGainDb (-6..+6 dB) */
+    float height_gain;    /* linear gain from HeightBedGainDb (-6..+6 dB) */
+    float bed_gain;       /* linear gain from SpatialBedGainDb (-6..+6 dB) */
+    float directionality; /* 0.50..1.50 speaker panning sharpness / width */
+    float elevation_lift; /* 0.00..1.50 overhead elevation lift multiplier */
+    float turn_smooth_ms; /* 10.0..80.0 ms spherical angular turn smoothing */
+} MccSpeakerMix;
+
 typedef struct MccRayApi {
     void                    *module;
     pfn_mcc_ray_init         init;
@@ -61,6 +70,9 @@ typedef struct MccRayApi {
     int  (__cdecl *hrtf_active)(void);
     void (__cdecl *hrtf_mix_lr)(const float *interleaved_lr, int frames);
     void (__cdecl *hrtf_mix_top_refl)(const float *mono, int frames, float sx, float sz);
+    void (__cdecl *reverb_push)(const float *mono, int frames, float send_gain);
+    int  (__cdecl *reverb_pull_quad)(float *tfl, float *tfr, float *tbl, float *tbr, int frames);
+    void (__cdecl *get_speaker_mix)(MccSpeakerMix *out_mix);
 } MccRayApi;
 
 #ifdef MCC_RAY_AUDIO_EXPORTS
@@ -88,6 +100,9 @@ MCC_RAY_API int  __cdecl mcc_ray_is_active(void);
 MCC_RAY_API int  __cdecl mcc_ray_hrtf_active(void);
 MCC_RAY_API void __cdecl mcc_ray_hrtf_mix_lr(const float *interleaved_lr, int frames);
 MCC_RAY_API void __cdecl mcc_ray_hrtf_mix_top_refl(const float *mono, int frames, float sx, float sz);
+MCC_RAY_API void __cdecl mcc_ray_reverb_push(const float *mono, int frames, float send_gain);
+MCC_RAY_API int  __cdecl mcc_ray_reverb_pull_quad(float *tfl, float *tfr, float *tbl, float *tbr, int frames);
+MCC_RAY_API void __cdecl mcc_ray_get_speaker_mix(MccSpeakerMix *out_mix);
 #endif
 
 /* Optional header-only dynamic loader for game mods (zero hard dependency) */
@@ -114,6 +129,9 @@ static inline int mcc_ray_load_api(MccRayApi *api, const wchar_t *search_dir) {
     api->hrtf_active  = (int (__cdecl *)(void))GetProcAddress(m, "mcc_ray_hrtf_active");
     api->hrtf_mix_lr  = (void (__cdecl *)(const float *, int))GetProcAddress(m, "mcc_ray_hrtf_mix_lr");
     api->hrtf_mix_top_refl = (void (__cdecl *)(const float *, int, float, float))GetProcAddress(m, "mcc_ray_hrtf_mix_top_refl");
+    api->reverb_push  = (void (__cdecl *)(const float *, int, float))GetProcAddress(m, "mcc_ray_reverb_push");
+    api->reverb_pull_quad = (int (__cdecl *)(float *, float *, float *, float *, int))GetProcAddress(m, "mcc_ray_reverb_pull_quad");
+    api->get_speaker_mix  = (void (__cdecl *)(MccSpeakerMix *))GetProcAddress(m, "mcc_ray_get_speaker_mix");
     if (!api->init || !api->set_listener || !api->update_voice) {
         FreeLibrary(m);
         api->module = NULL;

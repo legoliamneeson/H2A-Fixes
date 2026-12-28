@@ -126,6 +126,8 @@ struct TopReflAcc {
   }
 };
 inline TopReflAcc topRefl{};
+inline int (__cdecl *reverbPull)(float *, float *, float *, float *, int) = nullptr;
+inline void (__cdecl *mixGet)(void *) = nullptr;
 struct Redirect {
   float mix = 0, level = 0, blockPeak = 0;
   Ray last{};
@@ -164,8 +166,8 @@ struct Redirect {
         const float base = 0.30f + 0.28f * up * up * (3 - 2 * up);
         target = base * nearFade * nearFade * (3 - 2 * nearFade) * rangeGain;
       } else {
-        const float up = std::clamp((ray.elevation - .07f) / (strong ? .34f : .45f), 0.f, 1.f);
-        target = (authored ? .28f : .68f) * up * up * (3 - 2 * up) * rangeGain;
+        const float up = std::clamp((ray.elevation - .20f) / (strong ? .36f : .48f), 0.f, 1.f);
+        target = (authored ? .28f : .72f) * up * up * (3 - 2 * up) * rangeGain;
       }
       if (target > 0)
         last = ray;

@@ -16,6 +16,7 @@ files = {
     win + 'HaloCEAtmos.dll': 'halo-ce/HaloCEAtmos.dll',
     win + 'HaloXAudioAtmos.dll': 'halo-xaudio/HaloXAudioAtmos.dll',
     win + 'MCCRayAudio.dll': 'ray-audio/MCCRayAudio.dll',
+    win + 'MCCAudioTuner.exe': 'ray-audio/MCCAudioTuner.exe',
     win + 'phonon.dll': 'ray-audio/phonon.dll',
     win + 'MCCSpatialAudio.ini': 'MCCSpatialAudio.ini',
 }
@@ -31,7 +32,7 @@ def build(output, test=False):
 
 if __name__=='__main__':
     output=Path(sys.argv[1]).resolve()
-    setup=output.with_name('MCC-Spatial-Setup-v4.0.exe')
+    setup=output.with_name('MCC-Spatial-Setup-v4.2.exe')
     build(setup)
     with zipfile.ZipFile(output,'x',zipfile.ZIP_DEFLATED) as z:
         z.write(setup,setup.name)

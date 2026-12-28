@@ -17,4 +17,7 @@ clang-cl /nologo /std:c++17 /EHsc /O2 /MT /LD /D_CRT_SECURE_NO_WARNINGS ^
 copy /Y "%SA%\lib\windows-x64\phonon.dll" "%~dp0phonon.dll" >nul
 
 clang-cl /nologo /std:c++17 /EHsc /O2 /MT /D_CRT_SECURE_NO_WARNINGS test_ray_audio.cpp /link user32.lib /OUT:test_ray_audio.exe || exit /b 1
-echo Built MCCRayAudio.dll + test_ray_audio.exe
+
+clang-cl /nologo /std:c++17 /EHsc /O2 /MT /D_CRT_SECURE_NO_WARNINGS mcc_audio_tuner.cpp /link user32.lib gdi32.lib comctl32.lib dwmapi.lib /SUBSYSTEM:WINDOWS /OUT:MCCAudioTuner.exe || exit /b 1
+
+echo Built MCCRayAudio.dll + test_ray_audio.exe + MCCAudioTuner.exe
