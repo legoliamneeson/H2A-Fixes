@@ -110,6 +110,7 @@ static bool g_dirty_save = false;
 
 static HANDLE g_telem_map = nullptr;
 static const MccRayTelemetry *g_telem = nullptr;
+static DWORD  g_mcc_pid = 0;
 static float g_bar_occ = 0.0f;
 static float g_bar_indoor = 0.0f;
 
@@ -280,6 +281,23 @@ static void poll_telemetry() {
     ULONGLONG now = GetTickCount64();
     bool live = (g_telem && g_telem->magic == MCC_RAY_TELEMETRY_MAGIC &&
                  g_telem->heartbeat_ms > 0 && (now - g_telem->heartbeat_ms) < 2500);
+
+    if (live && g_telem->pid != 0) {
+        g_mcc_pid = g_telem->pid;
+    } else if (g_mcc_pid != 0) {
+        // MCC was running and has now exited (or cleared telemetry): auto-exit tuner immediately
+        // so Steam never hangs on "Stopping" waiting for a child process!
+        bool still_alive = false;
+        HANDLE hp = OpenProcess(SYNCHRONIZE, FALSE, g_mcc_pid);
+        if (hp) {
+            still_alive = (WaitForSingleObject(hp, 0) == WAIT_TIMEOUT);
+            CloseHandle(hp);
+        }
+        if (!still_alive || (g_telem && g_telem->heartbeat_ms == 0)) {
+            DestroyWindow(g_hwnd);
+            return;
+        }
+    }
 
     wchar_t sbuf[256]{};
     wchar_t mbuf[256]{};
@@ -552,7 +570,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_TIMER: {
         if (wp == kTimerTelem) {
-            if (IsWindowVisible(hwnd)) poll_telemetry();
+            poll_telemetry();
         } else if (wp == kTimerSave) {
             KillTimer(hwnd, kTimerSave);
             if (g_dirty_save) {
