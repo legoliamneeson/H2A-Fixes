@@ -9,7 +9,7 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 class Setup {
-    const string Title = "MCC Spatial & Raytraced Audio 4.2";
+    const string Title = "MCC Spatial & Raytraced Audio 4.3";
     const string Bin = @"MCC\Binaries\Win64\";
     const string Miles = @"halo2\mss64.dll", Original = @"halo2\mss64_orig.dll";
     const string Stock = "CD133A07CF8F804B373B76CBEF02652E7FB71D75F603D4923C090DC2AED33142";

@@ -18,6 +18,15 @@
 #include "spatial_atmos.h"
 #include "../../ray-audio/steam_hrtf.h"
 
+/* C1-continuous soft-knee limiter (value & slope = 1.0 at +/-knee, ZERO step-cliff pop!) */
+static inline float soft_clip(float x, float knee, float ceil_v)
+{
+    float span = ceil_v - knee;
+    if (x > knee)  return knee + span * tanhf((x - knee) / span);
+    if (x < -knee) return -knee + span * tanhf((x + knee) / span);
+    return x;
+}
+
 static const GUID kCLSID_MMDeviceEnumerator = { 0xBCDE0395, 0xE52F, 0x467C, { 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E } };
 static const GUID kIID_IMMDeviceEnumerator  = { 0xA95664D2, 0x9614, 0x4F35, { 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6 } };
 static const GUID kIID_ISpatialAudioClient  = { 0xBBF8E066, 0xAAAA, 0x49BE, { 0x9A, 0x4D, 0xFD, 0x2A, 0x85, 0x8E, 0xA2, 0x7F } };
@@ -62,8 +71,12 @@ typedef struct {
     LONG waiting_wr;
     int wait_ticks;
     volatile LONG generation, rendered_generation, rendered_ms;
+    volatile LONG pending_reset;
     float last_s;
     int need_fadein;
+    int had_partial;
+    float pan_g[ATMOS_BED_CH];
+    int pan_init;
 } AtmosObjBuf;
 
 typedef struct {
@@ -78,7 +91,10 @@ typedef struct {
 static AtmosBedBuf g_beds[ATMOS_MAX_BEDS];
 static float g_bed_last[ATMOS_BED_CH];
 static int g_bed_fadein[ATMOS_BED_CH];
-static LONG g_stat_obj_under;
+static float g_bed_lim_env;
+static float g_top_lim_env;
+static LONG g_stat_obj_mid_under;
+static LONG g_stat_obj_tail;
 static DWORD g_stat_last_ms;
 static float g_top_hpf_x1[4], g_top_hpf_y1[4];
 static volatile float g_height_gain = 0.85f;
@@ -194,12 +210,9 @@ void atmos_reset_obj(int slot)
     o = &g_objs[slot];
     InterlockedIncrement(&o->generation);
     InterlockedExchange(&o->rendered_ms, 0);
-    o->cur_init = 0;
     o->pos_valid = 0;
-    o->primed = 0;
-    o->waiting_wr = o->wr;
-    o->need_fadein = 1;
     InterlockedExchange(&o->rd, o->wr);
+    InterlockedExchange(&o->pending_reset, 1);
 }
 
 void atmos_push_obj(int slot, const float *in, unsigned frames, int stride,
@@ -516,6 +529,9 @@ static void run_steam_hrtf_h2(IMMDevice *dev)
                 InterlockedExchange(&o->rendered_ms, (LONG)GetTickCount());
             }
 
+            H2SpeakerMix smix = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 22.0f };
+            if (g_mix_get) g_mix_get(&smix);
+
             /* 3) Render active dynamic 3D objects through Steam Audio Binaural HRTF */
             for (i = 0; i < SH_DYN; i++) {
                 AtmosObjBuf *o = &g_objs[i];
@@ -523,24 +539,30 @@ static void run_steam_hrtf_h2(IMMDevice *dev)
                 UINT32 copy;
                 float dx = 0.0f, dy = 0.0f, dz = -1.0f;
                 if (!o->primed) {
-                    if (avail >= 240) { o->primed = 1; o->need_fadein = 1; }
-                    else avail = 0;
+                    if (avail >= 2880) {
+                        o->primed = 1; o->need_fadein = 1; o->wait_ticks = 0;
+                    } else if (avail > 0 && wr == o->waiting_wr) {
+                        if (++o->wait_ticks >= 6) { o->primed = 1; o->need_fadein = 1; o->wait_ticks = 0; }
+                        else avail = 0;
+                    } else {
+                        o->waiting_wr = wr; o->wait_ticks = 0; avail = 0;
+                    }
                 }
-                if (avail > ATMOS_RING_FRAMES / 2) { rd = wr - 1920; avail = wr - rd; o->need_fadein = 1; }
+                if (avail > 6144) { rd = wr - 3072; avail = wr - rd; o->need_fadein = 1; }
                 if (avail > 0) { dyn_live[i] = 1; dyn_idle[i] = 0; }
                 else if (dyn_live[i]) { dyn_idle[i]++; }
                 if (!dyn_live[i]) continue;
                 copy = (avail > 0) ? ((UINT32)avail < frames ? (UINT32)avail : frames) : 0;
                 for (f = 0; f < copy; f++) obj_tmp[f] = o->ring[(rd + (LONG)f) & ATMOS_RING_MASK];
                 if (copy > 0 && o->need_fadein) {
-                    UINT32 fi = copy < 128 ? copy : 128;
-                    for (f = 0; f < fi; f++) obj_tmp[f] *= (float)f / (float)fi;
+                    UINT32 fi = copy < 96 ? copy : 96;
+                    for (f = 0; f < fi; f++) obj_tmp[f] *= (float)(f + 1) / (float)fi;
                     o->need_fadein = 0;
                 }
                 if (copy > 0) o->last_s = obj_tmp[copy - 1];
                 if (copy < frames) {
                     float lv = o->last_s;
-                    for (f = copy; f < frames; f++) { lv *= 0.85f; obj_tmp[f] = lv; }
+                    for (f = copy; f < frames; f++) { lv *= 0.94f; obj_tmp[f] = lv; }
                     o->last_s = lv; o->need_fadein = 1;
                 }
                 if (copy > 0) {
@@ -553,14 +575,18 @@ static void run_steam_hrtf_h2(IMMDevice *dev)
                     float h = hypotf(tx, tz), r = hypotf(h, ty);
                     float az = h > 0.001f ? atan2f(tx, -tz) : o->azimuth;
                     float el = atan2f(ty, h);
+                    if (el > 0.0f) {
+                        el = el * smix.elevation_lift;
+                        if (el > 1.54f) el = 1.54f;
+                    }
                     if (!o->cur_init) {
                         o->azimuth = az; o->elevation = el; o->radius = r; o->cur_init = 1;
                     } else {
                         float dt = (float)frames / 48000.0f;
-                        float alpha = 1.0f - expf(-dt / 0.025f);
+                        float tau = (smix.turn_smooth_ms > 5.0f ? smix.turn_smooth_ms : 22.0f) * 0.001f;
+                        float alpha = 1.0f - expf(-dt / tau);
                         float delta = remainderf(az - o->azimuth, 6.283185307f);
-                        float limit = 48.0f * dt;
-                        o->azimuth += fminf(limit, fmaxf(-limit, delta * alpha));
+                        o->azimuth += delta * alpha;
                         o->elevation += (el - o->elevation) * alpha;
                         o->radius += (r - o->radius) * alpha;
                     }
@@ -582,10 +608,11 @@ static void run_steam_hrtf_h2(IMMDevice *dev)
             for (f = 0; f < frames; f++) {
                 float l = out_lr[f * 2 + 0];
                 float r = out_lr[f * 2 + 1];
-                sh_lpl += 0.32f * (l - sh_lpl);
-                sh_lpr += 0.32f * (r - sh_lpr);
-                l += 0.35f * (l - sh_lpl);
-                r += 0.35f * (r - sh_lpr);
+                /* Calibrated MIT KEMAR pinna air-shelf (+1.8 dB above ~4.5 kHz, crisp without harshness) */
+                sh_lpl += 0.44f * (l - sh_lpl);
+                sh_lpr += 0.44f * (r - sh_lpr);
+                l += 0.22f * (l - sh_lpl);
+                r += 0.22f * (r - sh_lpr);
                 float pk = fabsf(l);
                 float pr = fabsf(r);
                 if (pr > pk) pk = pr;
@@ -779,14 +806,14 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                 avail = wr - rd[bi];
                 int starting = !g_beds[bi].primed;
                 if (starting) {
-                    if (avail >= 1920) g_beds[bi].primed = 1;
+                    if (avail >= 2880) g_beds[bi].primed = 1;
                     else avail = 0;
                 }
                 /* DirectSound can unlock the entire 256 ms buffer twice at startup.
                    Keep ring capacity separate from the desired playback latency. */
-                if (avail > (starting ? 4096 : 6144)) {
-                    rd[bi] = wr - 2048;
-                    avail = 2048;
+                if (avail > (starting ? 5120 : 6656)) {
+                    rd[bi] = wr - 3072;
+                    avail = 3072;
                     g_beds[bi].over++;
                 }
                 if (g_beds[bi].primed && avail < (LONG)frames) g_beds[bi].under++;
@@ -806,26 +833,90 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                         fc += p[2]*p[2];
                     }
                     float target = fc < 1e-8f ? eff_center_fill * fmaxf(0, (mid-side)/(mid+side+1e-9f)) : 0;
-                    bed->fill += (target - bed->fill) * (target > bed->fill ? 0.12f : 1.0f);
+                    bed->fill += (target - bed->fill) * (target > bed->fill ? 0.12f : 0.35f);
                 } else bed->fill = 0;
                 bed->played += copy[bi];
                 if (copy[bi] > maxc) maxc = copy[bi];
             }
 
-            /* Excess mono voices share the existing speaker channels. No extra
-               Windows objects or independent playback clock are needed. */
+            /* Excess mono voices share the existing speaker channels. Give every
+               fallback voice the same 60ms (2880-sample) priming (> Miles 42.7ms
+               2048-sample burst interval, phase-aligned with bed[0]!), 96-sample
+               fade-in, smooth per-speaker pan gain ramping, and exponential fade-out! */
             static float extra[ATMOS_BED_CH][ATMOS_RING_FRAMES];
+            static float vbuf[ATMOS_RING_FRAMES];
 
             UINT32 extra_len = 0, voices = 0;
             for (int j = (int)max_dyn; j < ATMOS_MAX_VOICES; j++) {
                 AtmosObjBuf *o = &g_objs[j];
+                if (InterlockedExchange(&o->pending_reset, 0)) {
+                    o->cur_init = 0;
+                    o->pan_init = 0;
+                    o->primed = 0;
+                    o->waiting_wr = o->wr;
+                    o->wait_ticks = 0;
+                    o->need_fadein = 1;
+                    o->had_partial = 0;
+                }
                 LONG rd = o->rd, wr = o->wr;
-                if (wr == rd) continue;
                 LONG initial_rd = rd;
-                if ((unsigned)(wr-rd) > ATMOS_RING_FRAMES/2) rd = wr - 1536;
-                UINT32 count = (UINT32)(wr-rd);
-                if (count > frames) count = frames;
-                if (!count) continue;
+                LONG avail = wr - rd;
+                if (!o->primed) {
+                    if (avail >= 2880) {
+                        o->primed = 1;
+                        o->need_fadein = 1;
+                        o->wait_ticks = 0;
+                    } else if (avail > 0 && wr == o->waiting_wr) {
+                        if (++o->wait_ticks >= 6) {
+                            o->primed = 1;
+                            o->need_fadein = 1;
+                            o->wait_ticks = 0;
+                        } else {
+                            avail = 0;
+                        }
+                    } else {
+                        o->waiting_wr = wr;
+                        o->wait_ticks = 0;
+                        avail = 0;
+                    }
+                }
+                if (avail > 6144) {
+                    rd = wr - 3072;
+                    avail = wr - rd;
+                    o->need_fadein = 1;
+                }
+                UINT32 count = (avail > 0) ? ((UINT32)avail < frames ? (UINT32)avail : frames) : 0;
+                if (count == 0 && fabsf(o->last_s) < 1e-5f) {
+                    o->last_s = 0.0f;
+                    o->primed = 0;
+                    o->pan_init = 0;
+                    o->need_fadein = 1;
+                    continue;
+                }
+                UINT32 f;
+                for (f = 0; f < count; f++) {
+                    vbuf[f] = o->ring[(rd + (LONG)f) & ATMOS_RING_MASK];
+                }
+                if (count > 0 && o->need_fadein) {
+                    UINT32 fi = count < 96 ? count : 96;
+                    for (f = 0; f < fi; f++) vbuf[f] *= (float)(f + 1) / (float)fi;
+                    o->need_fadein = 0;
+                }
+                if (count > 0) o->last_s = vbuf[count - 1];
+                if (count < frames) {
+                    float lv = o->last_s;
+                    for (f = count; f < frames; f++) {
+                        lv *= 0.94f;
+                        vbuf[f] = lv;
+                    }
+                    o->last_s = lv;
+                    o->need_fadein = 1;
+                    if (count == 0 && fabsf(lv) < 1e-5f) {
+                        o->last_s = 0.0f;
+                        o->primed = 0;
+                        o->pan_init = 0;
+                    }
+                }
                 float x = o->sx, y = o->sy, z = o->sz;
                 /* Speaker directions in BED_TYPES order, excluding LFE. */
                 float gains[ATMOS_BED_CH] = {
@@ -848,15 +939,26 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                     power += gains[c]*gains[c];
                 }
                 float scale = 1.0f / sqrtf(power + 1e-10f);
+                float inv_frames = 1.0f / (float)(frames > 0 ? frames : 1);
                 for (c=0; c<ATMOS_BED_CH; c++) {
-                    if (count > extra_len) memset(extra[c]+extra_len, 0, (count-extra_len)*sizeof(float));
-                    if (!gains[c]) continue;
-                    float gain = gains[c]*scale;
-                    for (UINT32 f=0; f<count; f++)
-                        extra[c][f] += gain*o->ring[(rd+f)&ATMOS_RING_MASK];
+                    if (frames > extra_len) memset(extra[c]+extra_len, 0, (frames-extra_len)*sizeof(float));
+                    float tgt_g = gains[c] * scale;
+                    float cur_g = o->pan_init ? o->pan_g[c] : tgt_g;
+                    if (cur_g < 1e-5f && tgt_g < 1e-5f) {
+                        o->pan_g[c] = 0.0f;
+                        continue;
+                    }
+                    float dg = (tgt_g - cur_g) * inv_frames;
+                    float g = cur_g;
+                    for (f = 0; f < frames; f++) {
+                        g += dg;
+                        extra[c][f] += g * vbuf[f];
+                    }
+                    o->pan_g[c] = tgt_g;
                 }
-                if (count > extra_len) extra_len = count;
-                InterlockedCompareExchange(&o->rd, rd+(LONG)count, initial_rd);
+                o->pan_init = 1;
+                if (frames > extra_len) extra_len = frames;
+                if (count > 0) InterlockedCompareExchange(&o->rd, rd+(LONG)count, initial_rd);
                 voices++;
                 extra_frames += count;
             }
@@ -865,8 +967,13 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
             /* Request center first so that a failed output can use the front
                pair in this same render block. Keep extra effects out of FC. */
             static float top_refl[4][2048];
+            static float bed_ear[ATMOS_BED_IN_CH][2048];
+            static float bed_top[4][2048];
+            float *bed_dst[ATMOS_BED_CH] = {0};
             int has_top_refl = atmos_pull_ray_refl(top_refl, frames);
             int center_ready = 0;
+            UINT32 safe_frames = frames <= 2048 ? frames : 2048;
+            UINT32 safe_maxc = maxc <= safe_frames ? maxc : safe_frames;
             for (int pass = 0; pass < ATMOS_BED_CH; pass++) {
                 c = pass == 0 ? 2 : (pass < 3 ? pass-1 : pass);
                 BYTE *buf = NULL;
@@ -883,83 +990,128 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                     continue;
                 }
                 if (c == 2) center_ready = 1;
-                {
-                    float *dst = (float *)buf;
-                    UINT32 f;
-                    if (c < ATMOS_BED_IN_CH) {
-                        for (f = 0; f < maxc; f++) {
-                            float v = 0.0f;
-                            for (bi = 0; bi < ATMOS_MAX_BEDS; bi++) {
-                                if (f < copy[bi]) {
-                                    AtmosBedBuf *b = &g_beds[bi];
-                                    float sample = b->ring[((rd[bi] + (LONG)f) & BED_MASK) * ATMOS_BED_IN_CH + c];
-                                    v += sample;
-                                    if (!center_ready && c < 2)
-                                        v += 0.70710678f * b->ring[((rd[bi]+(LONG)f)&BED_MASK)*8+2];
-                                    if (c == 2 && (b->fill || fill_start[bi])) {
-                                        const float *p = &b->ring[((rd[bi] + (LONG)f) & BED_MASK) * 8];
-                                        float gain = fill_start[bi] + (b->fill - fill_start[bi]) * (f+1) / copy[bi];
-                                        v += (p[0]+p[1]) * 0.5f * gain;
-                                    }
-                                    float level = fabsf(sample);
-                                    if (level > b->peak) b->peak = level;
-                                    if (c == 2 && level > b->center) b->center = level;
-                                }
+                bed_dst[c] = (float *)buf;
+            }
+
+            /* Sum all 8 ear-level channels first, then apply a smooth linked peak-envelope limiter
+               + C1-continuous soft_clip so bed[0]+bed[2]+extra NEVER pops or triggers Dolby MAT pumping! */
+            for (c = 0; c < ATMOS_BED_IN_CH; c++) {
+                if (!bed_dst[c]) continue;
+                for (UINT32 f = 0; f < safe_maxc; f++) {
+                    float v = 0.0f;
+                    for (bi = 0; bi < ATMOS_MAX_BEDS; bi++) {
+                        if (f < copy[bi]) {
+                            AtmosBedBuf *b = &g_beds[bi];
+                            float sample = b->ring[((rd[bi] + (LONG)f) & BED_MASK) * ATMOS_BED_IN_CH + c];
+                            v += sample;
+                            if (!center_ready && c < 2)
+                                v += 0.70710678f * b->ring[((rd[bi]+(LONG)f)&BED_MASK)*8+2];
+                            if (c == 2 && (b->fill || fill_start[bi])) {
+                                const float *p = &b->ring[((rd[bi] + (LONG)f) & BED_MASK) * 8];
+                                float gain = fill_start[bi] + (b->fill - fill_start[bi]) * (f+1) / copy[bi];
+                                v += (p[0]+p[1]) * 0.5f * gain;
                             }
-                            v *= 0.85f * smix.bed_gain;
-                            if (f < extra_len) {
-                                v += extra[c][f] * smix.dyn_gain;
-                                if (!center_ready && c < 2) v += 0.70710678f * extra[2][f] * smix.dyn_gain;
-                            }
-                            if (v > 0.98f || v < -0.98f) v = tanhf(v);
-                            dst[f] = v;
+                            float level = fabsf(sample);
+                            if (level > b->peak) b->peak = level;
+                            if (c == 2 && level > b->center) b->center = level;
                         }
-                    } else {
-                        /* Clean zero-delay high-passed overhead ambience bed */
-                        int t = c - ATMOS_BED_IN_CH;
-                        float x1 = g_top_hpf_x1[t], y1 = g_top_hpf_y1[t];
-                        for (f = 0; f < maxc; f++) {
-                            float s = 0.0f;
-                            for (bi = 0; bi < ATMOS_MAX_BEDS; bi++) {
-                                if (f < copy[bi]) {
-                                    unsigned idx = ((unsigned)((rd[bi] + (LONG)f) & BED_MASK)) * ATMOS_BED_IN_CH;
-                                    if (t == 0)      s += g_beds[bi].ring[idx + 0] * 0.35f + g_beds[bi].ring[idx + 6] * 0.65f;
-                                    else if (t == 1) s += g_beds[bi].ring[idx + 1] * 0.35f + g_beds[bi].ring[idx + 7] * 0.65f;
-                                    else if (t == 2) s += g_beds[bi].ring[idx + 4] * 0.35f + g_beds[bi].ring[idx + 6] * 0.65f;
-                                    else             s += g_beds[bi].ring[idx + 5] * 0.35f + g_beds[bi].ring[idx + 7] * 0.65f;
-                                }
-                            }
-                            float hp = 0.94f * (y1 + s - x1); /* ~480 Hz HPF */
-                            x1 = s; y1 = hp;
-                            float eff_height = g_is_headphones ? 0.0f : g_height_gain;
-                            dst[f] = hp * eff_height * 0.22f * smix.height_gain;
-                            if (f < extra_len) dst[f] = tanhf(dst[f] + extra[c][f] * smix.height_gain);
-                            if (has_top_refl) dst[f] = tanhf(dst[f] + top_refl[t][f] * smix.height_gain);
+                    }
+                    v *= 0.85f * smix.bed_gain;
+                    if (f < extra_len) {
+                        v += extra[c][f] * smix.dyn_gain;
+                        if (!center_ready && c < 2) v += 0.70710678f * extra[2][f] * smix.dyn_gain;
+                    }
+                    bed_ear[c][f] = v;
+                }
+            }
+            for (UINT32 f = 0; f < safe_maxc; f++) {
+                float pk = 0.0f;
+                for (c = 0; c < ATMOS_BED_IN_CH; c++) {
+                    if (!bed_dst[c]) continue;
+                    float av = fabsf(bed_ear[c][f]);
+                    if (av > pk) pk = av;
+                }
+                if (pk > g_bed_lim_env) g_bed_lim_env += (pk - g_bed_lim_env) * 0.06f;
+                else                    g_bed_lim_env += (pk - g_bed_lim_env) * 0.0003f;
+                float lg = (g_bed_lim_env > 0.86f) ? (0.86f / g_bed_lim_env) : 1.0f;
+                for (c = 0; c < ATMOS_BED_IN_CH; c++) {
+                    if (bed_dst[c]) bed_dst[c][f] = soft_clip(bed_ear[c][f] * lg, 0.88f, 0.98f);
+                }
+            }
+
+            /* Sum 4 overhead channels (HPF bed + extra height overflow + raytraced ceiling reflections & reverb),
+               then apply a linked 4-ch peak limiter + single C1-continuous soft_clip! */
+            for (int t = 0; t < 4; t++) {
+                c = ATMOS_BED_IN_CH + t;
+                if (!bed_dst[c]) continue;
+                float x1 = g_top_hpf_x1[t], y1 = g_top_hpf_y1[t];
+                float eff_height = g_is_headphones ? 0.0f : g_height_gain;
+                for (UINT32 f = 0; f < safe_maxc; f++) {
+                    float s = 0.0f;
+                    for (bi = 0; bi < ATMOS_MAX_BEDS; bi++) {
+                        if (f < copy[bi]) {
+                            unsigned idx = ((unsigned)((rd[bi] + (LONG)f) & BED_MASK)) * ATMOS_BED_IN_CH;
+                            if (t == 0)      s += g_beds[bi].ring[idx + 0] * 0.35f + g_beds[bi].ring[idx + 6] * 0.65f;
+                            else if (t == 1) s += g_beds[bi].ring[idx + 1] * 0.35f + g_beds[bi].ring[idx + 7] * 0.65f;
+                            else if (t == 2) s += g_beds[bi].ring[idx + 4] * 0.35f + g_beds[bi].ring[idx + 6] * 0.65f;
+                            else             s += g_beds[bi].ring[idx + 5] * 0.35f + g_beds[bi].ring[idx + 7] * 0.65f;
                         }
-                        if (has_top_refl && maxc < frames) {
-                            for (f = maxc; f < frames; f++) dst[f] = tanhf(top_refl[t][f] * smix.height_gain);
-                        }
-                        g_top_hpf_x1[t] = x1;
-                        g_top_hpf_y1[t] = y1;
                     }
-                    if (maxc > 0 && g_bed_fadein[c]) {
-                        UINT32 fi = maxc < 64 ? maxc : 64;
-                        for (f = 0; f < fi; f++) dst[f] *= (float)(f + 1) / (float)fi;
-                        g_bed_fadein[c] = 0;
+                    float hp = 0.94f * (y1 + s - x1); /* ~480 Hz HPF */
+                    x1 = s; y1 = hp;
+                    float tv = hp * eff_height * 0.22f * smix.height_gain;
+                    if (f < extra_len) tv += extra[c][f] * smix.height_gain;
+                    if (has_top_refl)  tv += top_refl[t][f] * smix.height_gain;
+                    bed_top[t][f] = tv;
+                }
+                if (has_top_refl && safe_maxc < safe_frames) {
+                    for (UINT32 f = safe_maxc; f < safe_frames; f++)
+                        bed_top[t][f] = top_refl[t][f] * smix.height_gain;
+                }
+                g_top_hpf_x1[t] = x1;
+                g_top_hpf_y1[t] = y1;
+            }
+            {
+                UINT32 top_end = has_top_refl ? safe_frames : safe_maxc;
+                for (UINT32 f = 0; f < top_end; f++) {
+                    float pk = 0.0f;
+                    for (int t = 0; t < 4; t++) {
+                        if (!bed_dst[ATMOS_BED_IN_CH + t]) continue;
+                        float av = fabsf(bed_top[t][f]);
+                        if (av > pk) pk = av;
                     }
-                    if (c == 2) {
-                        for (f = 0; f < maxc; f++) center_peak = fmaxf(center_peak, fabsf(dst[f]));
+                    if (pk > g_top_lim_env) g_top_lim_env += (pk - g_top_lim_env) * 0.05f;
+                    else                    g_top_lim_env += (pk - g_top_lim_env) * 0.0002f;
+                    float lg = (g_top_lim_env > 0.78f) ? (0.78f / g_top_lim_env) : 1.0f;
+                    for (int t = 0; t < 4; t++) {
+                        if (bed_dst[ATMOS_BED_IN_CH + t])
+                            bed_dst[ATMOS_BED_IN_CH + t][f] = soft_clip(bed_top[t][f] * lg, 0.80f, 0.94f);
                     }
-                    if (maxc > 0) g_bed_last[c] = dst[maxc - 1];
-                    if (maxc < frames && !(c >= ATMOS_BED_IN_CH && has_top_refl)) {
-                        float lv = g_bed_last[c];
-                        for (f = maxc; f < frames; f++) {
-                            lv *= 0.94f;
-                            dst[f] = lv;
-                        }
-                        g_bed_last[c] = lv;
-                        g_bed_fadein[c] = 1;
+                }
+            }
+
+            /* Smooth fade-in/fade-out edge protection on all 12 static bed channels */
+            for (c = 0; c < ATMOS_BED_CH; c++) {
+                float *dst = bed_dst[c];
+                UINT32 f;
+                if (!dst) continue;
+                if (safe_maxc > 0 && g_bed_fadein[c]) {
+                    UINT32 fi = safe_maxc < 64 ? safe_maxc : 64;
+                    for (f = 0; f < fi; f++) dst[f] *= (float)(f + 1) / (float)fi;
+                    g_bed_fadein[c] = 0;
+                }
+                if (c == 2) {
+                    for (f = 0; f < safe_maxc; f++) center_peak = fmaxf(center_peak, fabsf(dst[f]));
+                }
+                if (safe_maxc > 0) g_bed_last[c] = dst[safe_maxc - 1];
+                if (safe_maxc < frames && !(c >= ATMOS_BED_IN_CH && has_top_refl)) {
+                    float lv = g_bed_last[c];
+                    for (f = safe_maxc; f < frames; f++) {
+                        lv *= 0.94f;
+                        dst[f] = lv;
                     }
+                    g_bed_last[c] = lv;
+                    g_bed_fadein[c] = 1;
                 }
             }
             if (!center_ready) center_fallback++;
@@ -973,20 +1125,30 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
         /* 2. Dynamic 3D Atmos objects (with vertical height!) */
         for (i = 0; i < (int)max_dyn; i++) {
             AtmosObjBuf *o = &g_objs[i];
+            if (InterlockedExchange(&o->pending_reset, 0)) {
+                o->cur_init = 0;
+                o->pan_init = 0;
+                o->primed = 0;
+                o->waiting_wr = o->wr;
+                o->wait_ticks = 0;
+                o->need_fadein = 1;
+                o->had_partial = 0;
+            }
             generation[i] = o->generation;
             int positioned = 0;
             LONG rd = o->rd;
             LONG wr = o->wr;
             LONG avail = wr - rd;
             if (!o->primed) {
-                /* 40ms (1920 samples) priming cleanly eliminates Miles 48-sample vs WASAPI 480-sample
-                   underrun pops; only early-prime short clips after 2 consecutive idle ticks! */
-                if (avail >= 1920) {
+                /* 60ms (2880 samples) priming sits cleanly above Miles's 2048-sample (42.7ms)
+                   DirectSound burst period AND phase-aligns 3D objects with bed[0] (~70ms)!
+                   Only early-prime short one-shot clips after 6 idle ticks (60ms > 42.7ms). */
+                if (avail >= 2880) {
                     o->primed = 1;
                     o->need_fadein = 1;
                     o->wait_ticks = 0;
                 } else if (avail > 0 && wr == o->waiting_wr) {
-                    if (++o->wait_ticks >= 2) {
+                    if (++o->wait_ticks >= 6) {
                         o->primed = 1;
                         o->need_fadein = 1;
                         o->wait_ticks = 0;
@@ -999,12 +1161,18 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                     avail = 0;
                 }
             }
-            if (avail > (ATMOS_RING_FRAMES / 2)) {
-                rd = wr - 1536;
+            if (avail > 6144) {
+                rd = wr - 3072;
                 avail = wr - rd;
                 o->need_fadein = 1;
             }
-            if (dyn_obj[i] && o->primed && avail > 0 && avail < (LONG)frames) g_stat_obj_under++;
+            if (dyn_obj[i] && o->primed) {
+                if (o->had_partial) {
+                    if (avail > 0) { g_stat_obj_mid_under++; o->had_partial = 0; }
+                    else if (dyn_idle[i] >= 2) { g_stat_obj_tail++; o->had_partial = 0; }
+                }
+                if (avail > 0 && avail < (LONG)frames) o->had_partial = 1;
+            }
 
             if (avail > 0) {
                 dyn_idle[i] = 0;
@@ -1056,20 +1224,21 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                 } else {
                     ISpatialAudioObject_SetPosition(dyn_obj[i], 0.0f, 0.0f, -2.5f);
                 }
-                {
-                    float dvol = smix.dyn_gain;
-                    if (dvol < 0.25f) dvol = 0.25f; else if (dvol > 1.99f) dvol = 1.99f;
-                    if (FAILED(ISpatialAudioObject_SetVolume(dyn_obj[i], dvol))) positioned = 0;
-                }
+                /* Microsoft ISpatialAudioObject::SetVolume only accepts [0.0, 1.0]!
+                   Always pass 1.0f to SetVolume and apply smix.dyn_gain in DSP PCM with soft-clipping. */
+                if (FAILED(ISpatialAudioObject_SetVolume(dyn_obj[i], 1.0f))) positioned = 0;
 
                 if (SUCCEEDED(ISpatialAudioObject_GetBuffer(dyn_obj[i], &buf, &blen)) && buf && blen >= frames * sizeof(float)) {
                     float *dst = (float *)buf;
+                    float dvol = smix.dyn_gain;
+                    if (dvol < 0.25f) dvol = 0.25f; else if (dvol > 1.99f) dvol = 1.99f;
                     UINT32 f;
                     for (f = 0; f < copy; f++) {
-                        dst[f] = o->ring[(rd + (LONG)f) & ATMOS_RING_MASK];
+                        float s = o->ring[(rd + (LONG)f) & ATMOS_RING_MASK] * dvol;
+                        dst[f] = soft_clip(s, 0.85f, 0.96f);
                     }
                     if (copy > 0 && o->need_fadein) {
-                        UINT32 fi = copy < 128 ? copy / 4 : 32;
+                        UINT32 fi = copy < 96 ? copy : 96;
                         for (f = 0; f < fi; f++) dst[f] *= (float)(f + 1) / (float)fi;
                         o->need_fadein = 0;
                     }
@@ -1089,7 +1258,10 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                     }
                 }
 
-
+                if (dyn_idle[i] >= 3 && fabsf(o->last_s) < 1e-5f) {
+                    o->last_s = 0.0f;
+                    o->primed = 0;
+                }
                 if (dyn_idle[i] > 40) {
                     ISpatialAudioObject_SetEndOfStream(dyn_obj[i], 0);
                     ISpatialAudioObject_Release(dyn_obj[i]);
@@ -1124,8 +1296,10 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                 center_fallback = 0;
                 if (peak_extra) alog("[SpatialAtmos] fallback_peak=%u voice_frames=%u", peak_extra, extra_frames);
                 peak_extra = extra_frames = 0;
-                if (g_stat_obj_under) alog("[SpatialAtmos] obj_under=%ld", g_stat_obj_under);
-                g_stat_obj_under = 0;
+                if (g_stat_obj_mid_under || g_stat_obj_tail)
+                    alog("[SpatialAtmos] obj_mid_under=%ld obj_tail=%ld", g_stat_obj_mid_under, g_stat_obj_tail);
+                g_stat_obj_mid_under = 0;
+                g_stat_obj_tail = 0;
             }
         }
     }

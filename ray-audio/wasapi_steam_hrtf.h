@@ -349,10 +349,11 @@ static HRESULT STDMETHODCALLTYPE hk_rc_relbuf(IAudioRenderClient *self, UINT32 n
             for (UINT32 f = 0; f < blk; ++f) {
                 float l = dst[f * 2 + 0];
                 float r = dst[f * 2 + 1];
-                lpl += 0.32f * (l - lpl);
-                lpr += 0.32f * (r - lpr);
-                l += 0.35f * (l - lpl);
-                r += 0.35f * (r - lpr);
+                /* Calibrated MIT KEMAR pinna air-shelf (+1.8 dB above ~4.5 kHz, crisp without harshness) */
+                lpl += 0.44f * (l - lpl);
+                lpr += 0.44f * (r - lpr);
+                l += 0.22f * (l - lpl);
+                r += 0.22f * (r - lpr);
                 float pk = fabsf(l);
                 float pr = fabsf(r);
                 if (pr > pk) pk = pr;

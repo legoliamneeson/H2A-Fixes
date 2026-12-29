@@ -1102,7 +1102,8 @@ typedef struct {
     void   *drv_state;
     float   cur_gain;
     float   bed_cut;
-    int     reserved[10];
+    LONG    last_dsp_gen;
+    int     reserved[9];
 } AtmosTapState;
 
 typedef struct {
@@ -1124,6 +1125,7 @@ typedef struct {
     volatile DWORD start_ms, binding_ms;
     volatile DWORD last_ray_ms;
     volatile int   protect_center;
+    volatile LONG  dsp_gen;
     int            tap_attached;
     MccRayVoiceParams ray_params;
 } H2AtmosSlot;
@@ -1244,8 +1246,20 @@ static void AtmosTap_sample_process(void *state_ptr, const short *src, short *ds
         }
     }
     if (slot < 0) {
-        st->bed_cut = 0;
         st->cur_gain *= 0.85f;
+        if (st->bed_cut > 0.0005f) {
+            S32 k;
+            for (k = 0; k < n_samples; k++) {
+                st->bed_cut *= 0.996f;
+                if (st->bed_cut <= 0.0005f) { st->bed_cut = 0.0f; break; }
+                float ds = (float)src[k] * (1.0f - st->bed_cut);
+                if (ds > 32767.0f) ds = 32767.0f;
+                else if (ds < -32768.0f) ds = -32768.0f;
+                dst[k] = (short)ds;
+            }
+        } else {
+            st->bed_cut = 0.0f;
+        }
         return;
     }
 
@@ -1291,7 +1305,6 @@ static void AtmosTap_sample_process(void *state_ptr, const short *src, short *ds
         InterlockedIncrement(&g_center_blocks);
     }
     float cut = !g_h2_slots[slot].protect_center && lift > 0 && tgt > 0 && atmos_overhead_live(slot) ? 0.35f + 0.35f * lift : 0.0f;
-    if (cut == 0) st->bed_cut = 0;
     float cg = st->cur_gain;
     float raw_f[512];
     float rbuf[512];
@@ -1301,6 +1314,15 @@ static void AtmosTap_sample_process(void *state_ptr, const short *src, short *ds
     int do_ray = (slot < ATMOS_POSITIONAL_VOICES && !g_h2_slots[slot].protect_center);
     int ray_live = (do_ray && g_h2_slots[slot].ray_params.valid && (now_tap - g_h2_slots[slot].last_ray_ms < 250));
     int want_refl = (ray_live && live_vol >= 0.05f && g_h2_slots[slot].ray_params.ceiling_refl_gain > 0.02f);
+
+    /* Reset per-slot DSP state ONLY here on the Miles mixer thread (zero cross-thread race!) */
+    if (do_ray) {
+        LONG dgen = g_h2_slots[slot].dsp_gen;
+        if (st->last_dsp_gen != dgen) {
+            mcc_ray_dsp_reset(&g_h2_ray_dsp[slot]);
+            st->last_dsp_gen = dgen;
+        }
+    }
 
     if (live_vol > 0.01f && InterlockedIncrement(&g_tap_proc_logs) <= 8) {
         logf_raw("[ATMOS_TAP] slot=%d s=%p n=%d live_vol=%.3f pos=(%.2f,%.2f,%.2f)",
@@ -1321,9 +1343,7 @@ static void AtmosTap_sample_process(void *state_ptr, const short *src, short *ds
                 if (want_refl && got_r) {
                     float rscale = live_vol * dsb_v * 0.20f;
                     for (k = 0; k < blk; k++) {
-                        float rv = rbuf[k] * rscale;
-                        if (rv > 0.25f || rv < -0.25f) rv = 0.25f * tanhf(rv / 0.25f);
-                        rbuf[k] = rv;
+                        rbuf[k] = mcc_soft_clip(rbuf[k] * rscale, 0.20f, 0.28f);
                     }
                     atmos_push_ray_refl(rbuf, (unsigned)blk,
                                         g_h2_slots[slot].ray_params.ceiling_refl_dir[0],
@@ -1341,13 +1361,12 @@ static void AtmosTap_sample_process(void *state_ptr, const short *src, short *ds
         }
         for (k = 0; k < blk; k++) {
             cg += (tgt - cg) * (tgt > cg ? 0.04f : 0.004f);
-            float v = raw_f[k] * cg;
-            if (v > 0.95f || v < -0.95f) v = tanhf(v);
-            tmp[k] = v;
-            if (cut > 0) {
-                st->bed_cut += (cut - st->bed_cut) * 0.0015f;
+            tmp[k] = mcc_soft_clip(raw_f[k] * cg, 0.86f, 0.97f);
+            if (cut > 0.0f || st->bed_cut > 0.0005f) {
+                st->bed_cut += (cut - st->bed_cut) * 0.0025f;
+                if (cut == 0.0f && st->bed_cut <= 0.0005f) st->bed_cut = 0.0f;
             }
-            if (do_ray || cut > 0) {
+            if (do_ray || cut > 0.0f || st->bed_cut > 0.0f) {
                 float ds = raw_f[k] * (1.0f - st->bed_cut) * 32767.0f;
                 if (ds > 32767.0f) ds = 32767.0f;
                 else if (ds < -32768.0f) ds = -32768.0f;
@@ -1640,17 +1659,18 @@ void Hook_AIL_set_sample_channel_levels(HSAMPLE s, const S32 *src, const S32 *ds
                 float eff_sv = (h->sy > 0.30f) ? (sv * 1.4f) : sv;
                 float quiet_vol = eff_sv * 0.5f;
                 if (slot < 0) {
-                    /* Reserve the final third for new height cues. Existing voices
-                       can move through either region without changing slots. */
+                    /* Reserve the final third of dynamic objects for new height cues.
+                       NEVER steal a live playing dynamic slot mid-waveform (causes audible pops!) —
+                       prefer free/idle slots in [0..end) first so overflow voices smoothly use extra[20..120]! */
                     int limit = elevated ? maxd : maxd - maxd / 3;
                     int end = use_center ? ATMOS_MAX_VOICES : ATMOS_POSITIONAL_VOICES;
                     for (k = use_center ? ATMOS_POSITIONAL_VOICES : 0; k < end; k++) {
                         if (k >= limit && k < maxd) continue;
                         if (atmos_obj_pending(k) && now - g_h2_slots[k].last_ms < 250) continue;
-                        if (!g_h2_slots[k].active || (now - g_h2_slots[k].last_ms > 100)) {
+                        if (!g_h2_slots[k].active || (now - g_h2_slots[k].last_ms > 250)) {
                             free_slot = k;
                             break;
-                        } else if ((now - g_h2_slots[k].start_ms > 200) && g_h2_slots[k].vol < quiet_vol) {
+                        } else if (k >= maxd && (now - g_h2_slots[k].start_ms > 300) && g_h2_slots[k].vol < quiet_vol) {
                             quiet_vol = g_h2_slots[k].vol;
                             quiet_slot = k;
                         }
@@ -1666,13 +1686,16 @@ void Hook_AIL_set_sample_channel_levels(HSAMPLE s, const S32 *src, const S32 *ds
                         return;
                     }
                     if (g_h2_slots[slot].sample != s || !g_h2_slots[slot].active) {
+                        int same_recent = (g_h2_slots[slot].sample == s && (now - g_h2_slots[slot].last_ms < 200));
                         g_h2_slots[slot].active = 0;
                         g_h2_slots[slot].sample = s;
-                        g_h2_slots[slot].tap_attached = 0;
-                        g_h2_slots[slot].start_ms = now;
-                        memset(&g_h2_slots[slot].ray_params, 0, sizeof g_h2_slots[slot].ray_params);
-                        mcc_ray_dsp_reset(&g_h2_ray_dsp[slot]);
-                        atmos_reset_obj(slot);
+                        if (!same_recent) {
+                            g_h2_slots[slot].tap_attached = 0;
+                            g_h2_slots[slot].start_ms = now;
+                            memset(&g_h2_slots[slot].ray_params, 0, sizeof g_h2_slots[slot].ray_params);
+                            InterlockedIncrement(&g_h2_slots[slot].dsp_gen);
+                            atmos_reset_obj(slot);
+                        }
                     }
                     if (!g_h2_slots[slot].tap_attached) {
                         /* Leave the game's own stage-8 effects alone; attach AtmosTap to mono 3D voices

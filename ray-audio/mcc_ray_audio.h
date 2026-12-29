@@ -46,6 +46,12 @@ typedef int  (__cdecl *pfn_mcc_ray_update_voice)(
     int game_id,
     float ex, float ey, float ez,
     MccRayVoiceParams *out_params);
+typedef int  (__cdecl *pfn_mcc_ray_update_voice_ex)(
+    uint64_t voice_key,
+    int game_id,
+    float ex, float ey, float ez,
+    float clearance_m,
+    MccRayVoiceParams *out_params);
 typedef void (__cdecl *pfn_mcc_ray_remove_voice)(uint64_t voice_key);
 typedef int  (__cdecl *pfn_mcc_ray_is_active)(void);
 
@@ -73,6 +79,7 @@ typedef struct MccRayApi {
     void (__cdecl *reverb_push)(const float *mono, int frames, float send_gain);
     int  (__cdecl *reverb_pull_quad)(float *tfl, float *tfr, float *tbl, float *tbr, int frames);
     void (__cdecl *get_speaker_mix)(MccSpeakerMix *out_mix);
+    pfn_mcc_ray_update_voice_ex update_voice_ex;
 } MccRayApi;
 
 #ifdef MCC_RAY_AUDIO_EXPORTS
@@ -94,6 +101,12 @@ MCC_RAY_API int  __cdecl mcc_ray_update_voice(
     uint64_t voice_key,
     int game_id,
     float ex, float ey, float ez,
+    MccRayVoiceParams *out_params);
+MCC_RAY_API int  __cdecl mcc_ray_update_voice_ex(
+    uint64_t voice_key,
+    int game_id,
+    float ex, float ey, float ez,
+    float clearance_m,
     MccRayVoiceParams *out_params);
 MCC_RAY_API void __cdecl mcc_ray_remove_voice(uint64_t voice_key);
 MCC_RAY_API int  __cdecl mcc_ray_is_active(void);
@@ -132,6 +145,7 @@ static inline int mcc_ray_load_api(MccRayApi *api, const wchar_t *search_dir) {
     api->reverb_push  = (void (__cdecl *)(const float *, int, float))GetProcAddress(m, "mcc_ray_reverb_push");
     api->reverb_pull_quad = (int (__cdecl *)(float *, float *, float *, float *, int))GetProcAddress(m, "mcc_ray_reverb_pull_quad");
     api->get_speaker_mix  = (void (__cdecl *)(MccSpeakerMix *))GetProcAddress(m, "mcc_ray_get_speaker_mix");
+    api->update_voice_ex  = (pfn_mcc_ray_update_voice_ex)GetProcAddress(m, "mcc_ray_update_voice_ex");
     if (!api->init || !api->set_listener || !api->update_voice) {
         FreeLibrary(m);
         api->module = NULL;

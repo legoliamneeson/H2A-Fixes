@@ -244,9 +244,7 @@ static int __stdcall CEAtmosTap_read(FmodDspState *state, float *inbuf, float *o
         if (rblk > 512) rblk = 512;
         if (mcc_ray_dsp_process(&te->ray_dsp, outbuf + (size_t)roff * (size_t)outch, (int)rblk, outch, 48000, &te->ray_params, want_refl ? rbuf : nullptr) && want_refl) {
           for (unsigned k = 0; k < rblk; ++k) {
-            float rv = rbuf[k] * raud * 0.16f;
-            if (rv > 0.22f || rv < -0.22f) rv = 0.22f * tanhf(rv / 0.22f);
-            rbuf[k] = rv;
+            rbuf[k] = mcc_soft_clip(rbuf[k] * raud * 0.16f, 0.18f, 0.25f);
           }
           if (g_ray.hrtf_active && g_ray.hrtf_active() && g_ray.hrtf_mix_top_refl) {
             g_ray.hrtf_mix_top_refl(rbuf, (int)rblk, te->ray_params.ceiling_refl_dir[0], te->ray_params.ceiling_refl_dir[2]);
@@ -360,9 +358,7 @@ static int __stdcall CEAtmosTap_read(FmodDspState *state, float *inbuf, float *o
       cg += (tgt - cg) * 0.002f;
       cd += (tgt_dry - cd) * 0.002f;
       for (int c = 0; c < outch; ++c) dst[c] *= cd;
-      float v = mono * cg;
-      if (v > 0.75f || v < -0.75f) v = 0.75f * tanhf(v / 0.75f);
-      tmp[k] = v;
+      tmp[k] = mcc_soft_clip(mono * cg, 0.68f, 0.82f);
     }
     g_renderer.push_obj(slot, tmp, blk, sx, sy, sz);
     off += blk;
@@ -705,20 +701,33 @@ static HANDLE g_worker = nullptr;
 static void detach_halo1() {
   if (!g_halo1) return;
   logf("halo1.dll unloaded; resetting Halo CE Atmos state");
-  // Remove hooks if halo1.dll is still mapped, then uninitialize MinHook completely
-  // so stale hook entries at the same base address never cause MH_ERROR_ALREADY_CREATED
-  // if halo1.dll reloads later in the same MCC session!
-  if (g_hook_set3d) {
-    MH_DisableHook(g_hook_set3d);
-    MH_RemoveHook(g_hook_set3d);
-    g_hook_set3d = nullptr;
+  // CRITICAL: All 6 Halo DLLs share ImageBase=0x180000000!
+  // ONLY call MH_DisableHook/MH_RemoveHook if halo1.dll is STILL mapped at that exact address
+  // and still begins with our MinHook JMP (0xE9) — NEVER touch an unloaded address that may
+  // now belong to halo4.dll!
+  HMODULE cur_h1 = GetModuleHandleW(L"halo1.dll");
+  auto safe_unhook_h1 = [&](void **p) {
+    if (!*p) return;
+    HMODULE owner = nullptr;
+    if (cur_h1 && cur_h1 == g_halo1 &&
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR)*p, &owner) && owner == cur_h1) {
+      __try {
+        if (*(const uint8_t *)(*p) == 0xE9) {
+          MH_DisableHook(*p);
+          MH_RemoveHook(*p);
+        }
+      } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    *p = nullptr;
+  };
+  safe_unhook_h1(&g_hook_set3d);
+  safe_unhook_h1(&g_hook_setlis);
+  // NEVER call MH_Uninitialize() when halo1.dll has already unloaded (it would restore saved bytes
+  // into whatever DLL reloaded at 0x180000000, such as halo4.dll!).
+  if (cur_h1 && cur_h1 == g_halo1) {
+    MH_Uninitialize();
   }
-  if (g_hook_setlis) {
-    MH_DisableHook(g_hook_setlis);
-    MH_RemoveHook(g_hook_setlis);
-    g_hook_setlis = nullptr;
-  }
-  MH_Uninitialize();
   Sleep(25); // let any in-flight hook call exit cleanly before clearing pointers
   EnterCriticalSection(&g_slot_cs);
   memset(g_slots, 0, sizeof(g_slots));
@@ -800,18 +809,30 @@ static void attach_halo1(HMODULE mod) {
 static DWORD WINAPI worker_proc(LPVOID) {
   logf("HaloCEAtmos standalone loaded (waiting for halo1.dll)");
   ULONGLONG next_stat = GetTickCount64() + 5000;
+  HMODULE pending_h1 = nullptr;
+  ULONGLONG pending_since = 0;
   while (!g_stop.load()) {
     HMODULE mod = nullptr;
     if (GetModuleHandleExW(0, L"halo1.dll", &mod)) {
-      bool reloaded_same_base = (mod == g_halo1) && (g_hook_set3d != nullptr) &&
-          sig_ok((uintptr_t)mod + RVA_CH_SET3D, SIG_SET3D, sizeof SIG_SET3D);
-      if (mod != g_halo1 || reloaded_same_base) {
-        if (g_halo1) detach_halo1();
+      ULONGLONG now_chk = GetTickCount64();
+      if (mod != g_halo1) {
+        // Wait 1500ms before hooking halo1.dll so MCC's brief menu thumbnail scan never hooks/unhooks it!
+        if (pending_h1 != mod) {
+          pending_h1 = mod;
+          pending_since = now_chk;
+        } else if (now_chk - pending_since >= 1500) {
+          if (g_halo1) detach_halo1();
+          attach_halo1(mod);
+          pending_h1 = nullptr;
+        }
+      } else if (g_hook_set3d != nullptr && sig_ok((uintptr_t)mod + RVA_CH_SET3D, SIG_SET3D, sizeof SIG_SET3D)) {
+        detach_halo1();
         attach_halo1(mod);
       }
       FreeLibrary(mod);
-    } else if (g_halo1) {
-      detach_halo1();
+    } else {
+      pending_h1 = nullptr;
+      if (g_halo1) detach_halo1();
     }
 
     ULONGLONG now = GetTickCount64();

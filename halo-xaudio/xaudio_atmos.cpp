@@ -78,6 +78,7 @@ static volatile LONG  g_obs_logs  = 0;
 using ObsSetTlsFn = void (*)(void *ptr);
 static ObsSetTlsFn o_obs_h3 = nullptr, o_obs_odst = nullptr, o_obs_reach = nullptr;
 static void *g_obs_hook_h3 = nullptr, *g_obs_hook_odst = nullptr, *g_obs_hook_reach = nullptr;
+static std::atomic<bool> g_need_obs_h3{false}, g_need_obs_odst{false}, g_need_obs_reach{false};
 
 static void hk_obs_h3(void *p)    { g_obs_h3    = p; o_obs_h3(p); }
 static void hk_obs_odst(void *p)  { g_obs_odst  = p; o_obs_odst(p); }
@@ -114,7 +115,12 @@ static bool read_blam_world_camera(int game_id, X3DVec &wpos, X3DVec &wfwd, X3DV
       }
     }
   }
-  if (!obs) return false;
+  if (!obs) {
+    if (game_id == MCC_GAME_ODST)       g_need_obs_odst.store(true, std::memory_order_relaxed);
+    else if (game_id == MCC_GAME_REACH) g_need_obs_reach.store(true, std::memory_order_relaxed);
+    else                                g_need_obs_h3.store(true, std::memory_order_relaxed);
+    return false;
+  }
   __try {
     const float *base = (const float *)((const uint8_t *)obs + roff);
     wpos = { base[0], base[1], base[2] };
@@ -224,9 +230,95 @@ struct AtmosSlot {
 };
 static AtmosSlot g_slots[ce_atmos::MAX_DYN]{};
 
+// Exact 1-to-1 map from X3DDSPSettings* (written by X3DAudioCalculate) to 3D spatial state.
+// Used by byte-verified apply_voice_mix hooks in halo3.dll / halo3odst.dll / haloreach.dll
+// so 2D/1st-person voices (dsp_slot == nullptr) NEVER match 3D sources and elevated 3D voices
+// NEVER get stolen by ear-level voices at the same azimuth!
+static constexpr int X3D_MAP_N = 1024;
+struct X3DMapEntry {
+  void *volatile dsp;
+  volatile LONG seq; // even = stable, odd = writer active
+  float sx, sy, sz;
+  float ex, ey, ez;
+  float py;
+  float dist;
+  int valid;
+  ULONGLONG tick_ms;
+};
+static X3DMapEntry g_x3d_map[X3D_MAP_N]{};
+static std::atomic<int> g_mix_hook_active{0};
+
+static void store_x3d_entry(void *dsp, float sx, float sy, float sz,
+                            float ex, float ey, float ez, float py, float dist,
+                            int valid, ULONGLONG now_ms) {
+  if (!dsp) return;
+  unsigned h = (unsigned)(((uintptr_t)dsp >> 4) * 2654435761u) & (X3D_MAP_N - 1);
+  for (int i = 0; i < 64; ++i) {
+    unsigned idx = (h + i) & (X3D_MAP_N - 1);
+    X3DMapEntry &e = g_x3d_map[idx];
+    void *cur = e.dsp;
+    if (cur == dsp || cur == nullptr) {
+      if (cur == nullptr) {
+        void *prev = InterlockedCompareExchangePointer((PVOID volatile *)&e.dsp, dsp, nullptr);
+        if (prev != nullptr && prev != dsp) continue;
+      }
+      LONG s = InterlockedIncrement(&e.seq);
+      if ((s & 1) == 0) InterlockedIncrement(&e.seq); // guarantee odd during write
+      e.sx = sx; e.sy = sy; e.sz = sz;
+      e.ex = ex; e.ey = ey; e.ez = ez;
+      e.py = py; e.dist = dist;
+      e.valid = valid;
+      e.tick_ms = now_ms;
+      InterlockedIncrement(&e.seq); // even = stable
+      return;
+    }
+  }
+}
+
+static bool lookup_x3d_entry(void *dsp, X3DMapEntry &out, ULONGLONG now_ms) {
+  if (!dsp) return false;
+  unsigned h = (unsigned)(((uintptr_t)dsp >> 4) * 2654435761u) & (X3D_MAP_N - 1);
+  for (int i = 0; i < 64; ++i) {
+    unsigned idx = (h + i) & (X3D_MAP_N - 1);
+    X3DMapEntry &e = g_x3d_map[idx];
+    void *cur = e.dsp;
+    if (cur == nullptr) return false;
+    if (cur != dsp) continue;
+    for (int tries = 0; tries < 4; ++tries) {
+      LONG s1 = InterlockedCompareExchange(&e.seq, 0, 0);
+      if (s1 & 1) continue;
+      out.sx = e.sx; out.sy = e.sy; out.sz = e.sz;
+      out.ex = e.ex; out.ey = e.ey; out.ez = e.ez;
+      out.py = e.py; out.dist = e.dist;
+      out.valid = e.valid;
+      out.tick_ms = e.tick_ms;
+      LONG s2 = InterlockedCompareExchange(&e.seq, 0, 0);
+      if (s1 == s2) {
+        return out.valid != 0 && (now_ms >= out.tick_ms ? (now_ms - out.tick_ms) < 250 : true);
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
+static thread_local int   tl_in_mix = 0;
+static thread_local void *tl_mix_src_voice = nullptr;
+static thread_local int   tl_mix_vol_seen = 0;
+static thread_local float tl_mix_vol = 0.0f;
+static thread_local int   tl_mix_mat_seen = 0;
+static thread_local float tl_mix_mat68_max = 0.0f;
+static thread_local float tl_mix_mat_any_max = 0.0f;
+
+using ApplyVoiceMixFn = uintptr_t (__fastcall *)(void *, void *, void *, void *, void *);
+static ApplyVoiceMixFn o_mix_h3 = nullptr, o_mix_odst = nullptr, o_mix_reach = nullptr;
+static void *g_mix_hook_h3 = nullptr, *g_mix_hook_odst = nullptr, *g_mix_hook_reach = nullptr;
+static std::atomic<bool> g_need_mix_h3{false}, g_need_mix_odst{false}, g_need_mix_reach{false};
+
 // Stats & log caps
 static volatile LONG g_x3d_cnt = 0, g_mat_cnt = 0, g_match_cnt = 0, g_tap_cnt = 0;
 static volatile LONG g_x3d_logs = 0, g_bind_logs = 0, g_tap_logs = 0, g_src_logs = 0;
+static volatile LONG g_mix_2d_cnt = 0, g_mix_3d_cnt = 0;
 
 // ---------------------------------------------------------------------------
 // Minimal pass-through IXAPO for XAudio2 Source Voices (32-bit float PCM)
@@ -236,6 +328,8 @@ static const GUID kCLSID_HaloTapXAPO = {0x9D4E7A21,0x4B3C,0x48F1,{0xA2,0x91,0x7E
 struct VoiceEntry {
   void *voice;
   volatile float voice_vol;
+  volatile float last_mat_norm;
+  volatile int was_3d;
   volatile int elev_active;
   volatile int miss_cnt;
   volatile float sx, sy, sz;
@@ -277,6 +371,7 @@ public:
   UINT32 channels = 1;
   UINT32 sample_rate = 48000;
   double resamp_pos = 0.0;
+  float resamp_prev = 0.0f;
   uint32_t seen_reset_seq = 0;
   MccRayVoiceDsp ray_dsp{};
   SteamHrtfVoice sh_v{};
@@ -355,7 +450,7 @@ public:
   }
 
   HRESULT STDMETHODCALLTYPE Initialize(const void *, UINT32) noexcept override { return S_OK; }
-  void STDMETHODCALLTYPE Reset() noexcept override { cur_gain = 0.0f; cur_dry = 1.0f; }
+  void STDMETHODCALLTYPE Reset() noexcept override { cur_gain = 0.0f; cur_dry = 1.0f; resamp_pos = 0.0; resamp_prev = 0.0f; }
 
   HRESULT STDMETHODCALLTYPE LockForProcess(UINT32 inCnt, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *pIn,
                                            UINT32, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *) noexcept override {
@@ -365,6 +460,7 @@ public:
       sample_rate = pIn[0].pFormat->nSamplesPerSec;
       if (sample_rate == 0) sample_rate = 48000;
       resamp_pos = 0.0;
+      resamp_prev = 0.0f;
     }
     return S_OK;
   }
@@ -404,6 +500,7 @@ public:
         cur_dry = 1.0f;
         cur_gain = 0.0f;
         resamp_pos = 0.0;
+        resamp_prev = 0.0f;
         mcc_ray_dsp_reset(&ray_dsp);
         if (sh_init && g_inline_sh_state == 1) steam_hrtf_voice_reset(&g_inline_sh, &sh_v);
       }
@@ -416,12 +513,13 @@ public:
         neutral.eq_low = neutral.eq_mid = neutral.eq_high = 1.0f;
         mcc_ray_dsp_process(&ray_dsp, buf, (int)frames, (int)ch, (int)sample_rate, &neutral, nullptr);
       } else {
-        float rvol = clampf(ve_ray->vol, 0.0f, 1.0f);
-        // Only send per-voice early reflections to SteamHRTF; in Home Theater/Headphones Atmos mode
-        // the shared Valve Steam Audio 1st-Order Ambisonic Room Reverb Bus handles overhead reflections
-        // cleanly on the WASAPI clock with zero top_bed contention or stuttering!
-        bool want_refl = (sample_rate == 48000 && rvol >= 0.12f && ve_ray->ray_params.ceiling_refl_gain > 0.08f &&
-                          g_ray.hrtf_active && g_ray.hrtf_active() && g_ray.hrtf_mix_top_refl);
+        float rvol = clampf(ve_ray->vol, 0.0f, 1.5f);
+        // True linear voice gain (vv * mat_norm): near-silent distant voices stay silent instead of
+        // flooding topBed with thousands of phantom ceiling reflections!
+        bool hrtf_on = (g_ray.hrtf_active && g_ray.hrtf_active() && g_ray.hrtf_mix_top_refl);
+        bool want_refl = (sample_rate == 48000 && rvol >= 0.025f && ve_ray->ray_params.ceiling_refl_gain > 0.06f);
+        float refl_g = hrtf_on ? clampf(rvol * 0.30f, 0.0f, 0.16f) : clampf(rvol * 0.36f, 0.0f, 0.20f);
+        float rev_g  = clampf(rvol * 1.10f, 0.0f, 0.45f);
         float rbuf[512];
         UINT32 roff = 0;
         while (roff < frames) {
@@ -430,15 +528,20 @@ public:
           int got_r = mcc_ray_dsp_process(&ray_dsp, buf + (size_t)roff * (size_t)ch, (int)rblk, (int)ch, (int)sample_rate,
                                           &ve_ray->ray_params, want_refl ? rbuf : nullptr);
           if (want_refl && got_r) {
-            for (UINT32 k = 0; k < rblk; ++k) {
-              float rv = rbuf[k] * rvol * 0.15f;
-              if (rv > 0.20f || rv < -0.20f) rv = 0.20f * tanhf(rv / 0.20f);
-              rbuf[k] = rv;
+            if (hrtf_on) {
+              for (UINT32 k = 0; k < rblk; ++k) {
+                rbuf[k] = mcc_soft_clip(rbuf[k] * refl_g, 0.16f, 0.24f);
+              }
+              g_ray.hrtf_mix_top_refl(rbuf, (int)rblk, ve_ray->ray_params.ceiling_refl_dir[0], ve_ray->ray_params.ceiling_refl_dir[2]);
+            } else {
+              for (UINT32 k = 0; k < rblk; ++k) {
+                rbuf[k] = mcc_soft_clip(rbuf[k] * refl_g, 0.16f, 0.24f);
+              }
+              g_renderer.push_top_overflow(rbuf, rblk, ve_ray->ray_params.ceiling_refl_dir[0], ve_ray->ray_params.ceiling_refl_dir[2], roff);
             }
-            g_ray.hrtf_mix_top_refl(rbuf, (int)rblk, ve_ray->ray_params.ceiling_refl_dir[0], ve_ray->ray_params.ceiling_refl_dir[2]);
           }
           // Feed clean post-occlusion mono into the shared Valve Steam Audio Ambisonic Room Reverb Bus!
-          if (sample_rate == 48000 && g_ray.reverb_push && rvol >= 0.04f) {
+          if (sample_rate == 48000 && g_ray.reverb_push && rvol >= 0.015f) {
             float rev_in[512];
             if (ch == 1) {
               memcpy(rev_in, buf + (size_t)roff, (size_t)rblk * sizeof(float));
@@ -447,7 +550,7 @@ public:
                 rev_in[k] = 0.5f * (buf[(size_t)(roff + k) * (size_t)ch] + buf[(size_t)(roff + k) * (size_t)ch + 1]);
               }
             }
-            g_ray.reverb_push(rev_in, (int)rblk, rvol * 0.45f);
+            g_ray.reverb_push(rev_in, (int)rblk, rev_g);
           }
           roff += rblk;
         }
@@ -507,7 +610,7 @@ public:
       if (cur_dry < 0.999f) {
         float cd = cur_dry;
         for (UINT32 f = 0; f < frames; ++f) {
-          cd += (1.0f - cd) * 0.06f;
+          cd += (1.0f - cd) * 0.004f;
           for (UINT32 c = 0; c < ch; ++c) buf[f * ch + c] *= cd;
         }
         cur_dry = cd;
@@ -518,12 +621,25 @@ public:
     InterlockedIncrement(&g_tap_cnt);
     bool is_sh = (g_renderer.output_mode == ce_atmos::MODE_STEAM_HRTF);
     float eb = clampf((sy - 0.35f) / 0.65f, 0.0f, 1.0f);
-    float tgt = vol * wmix * (is_sh ? 0.58f : (1.10f + 0.45f * eb));
-    if (tgt > (is_sh ? 0.55f : 0.90f)) tgt = is_sh ? 0.55f : 0.90f;
-    bool ready_for_pull = use_top_bed || g_renderer.is_primed(slot);
-    // In SteamHRTF mode, NEVER mute ear-level dry (zero cutouts!), only pull elevated voices (sy > 0.08)
-    // In Home Theater, use a subtle 0.30 dry pull (0.15 on overflow) so voices NEVER chop or cut out!
-    float dry_pull = use_top_bed ? 0.15f : ((is_sh && sy <= 0.08f) ? 0.0f : 0.30f);
+    // Pure linear gain in (vv * mat_norm) with +8..+11 dB Dolby MAT headroom compensation:
+    // keeps real elevated combat loud & proportional in the overheads while NEVER boosting
+    // near-silent ghost voices! For top-bed overflow, offset push_top_overflow's 0.55x factor.
+    float base_tgt = is_sh
+        ? (vol * wmix * 1.35f)
+        : (vol * wmix * (2.60f + 1.00f * eb));
+    if (use_top_bed && !is_sh) base_tgt *= 1.45f;
+    float tgt = clampf(base_tgt, 0.0f, is_sh ? 0.65f : 0.95f);
+    // Only pull ear-level dry bed when the overhead object is genuinely primed AND audibly playing
+    // (tgt >= 0.035f) — guarantees zero silent cutouts!
+    bool ready_for_pull = (use_top_bed || g_renderer.is_primed(slot)) && (tgt >= 0.035f);
+    float dry_pull;
+    if (is_sh) {
+      dry_pull = use_top_bed ? 0.15f : ((sy <= 0.08f) ? 0.0f : 0.30f);
+    } else if (use_top_bed) {
+      dry_pull = g_renderer.is_headphones ? 0.55f : (0.42f + 0.18f * eb);
+    } else {
+      dry_pull = g_renderer.is_headphones ? 0.82f : (0.58f + 0.24f * eb);
+    }
     float tgt_dry = ready_for_pull ? (1.0f - wmix * dry_pull) : 1.0f;
 
     float cg = cur_gain;
@@ -543,19 +659,17 @@ public:
           mono *= inv_ch;
           float am = fabsf(mono);
           if (am > in_peak) in_peak = am;
-          cg += (tgt - cg) * 0.0012f;
-          cd += (tgt_dry - cd) * 0.0012f;
+          cg += (tgt - cg) * (tgt > cg ? 0.008f : 0.003f);
+          cd += (tgt_dry - cd) * 0.0035f;
           for (UINT32 c = 0; c < ch; ++c) s[c] *= cd;
-          float out = mono * cg;
-          if (out > 0.70f || out < -0.70f) out = 0.70f * tanhf(out / 0.70f);
-          tmp[k] = out;
+          tmp[k] = mcc_soft_clip(mono * cg, 0.72f, 0.86f);
         }
         if (slot >= 0) g_renderer.push_obj(slot, tmp, blk, sx, sy, sz);
         else           g_renderer.push_top_overflow(tmp, blk, sx, sz, off);
         off += blk;
       }
     } else {
-      // Linear resample non-48kHz voice (e.g. 22050/44100 Hz weapon/NPC SFX) to 48000 Hz
+      // Drift-free continuous linear resampler (keeps resamp_prev across quantum boundaries -> 0 underruns!)
       float mono_in[2048];
       UINT32 n_in = frames < 2048 ? frames : 2048;
       for (UINT32 k = 0; k < n_in; ++k) {
@@ -565,34 +679,43 @@ public:
         m *= inv_ch;
         float am = fabsf(m);
         if (am > in_peak) in_peak = am;
-        cd += (tgt_dry - cd) * 0.004f;
+        cd += (tgt_dry - cd) * 0.005f;
         for (UINT32 c = 0; c < ch; ++c) s[c] *= cd;
         mono_in[k] = m;
       }
-      double step = (double)sample_rate / 48000.0;
-      double pos = resamp_pos;
-      UINT32 out_k = 0;
-      while (pos < (double)n_in - 1.0) {
-        UINT32 i0 = (UINT32)pos;
-        float frac = (float)(pos - (double)i0);
-        float m = mono_in[i0] + (mono_in[i0 + 1] - mono_in[i0]) * frac;
-        cg += (tgt - cg) * 0.004f;
-        float out = m * cg;
-        if (out > 0.70f || out < -0.70f) out = 0.70f * tanhf(out / 0.70f);
-        tmp[out_k++] = out;
-        if (out_k == 512) {
-          if (slot >= 0) g_renderer.push_obj(slot, tmp, 512, sx, sy, sz);
-          else           g_renderer.push_top_overflow(tmp, 512, sx, sz);
-          out_k = 0;
+      if (n_in > 0) {
+        double step = (double)sample_rate / 48000.0;
+        double pos = resamp_pos;
+        if (pos < -1.0 || pos >= (double)n_in) pos = 0.0;
+        UINT32 out_k = 0;
+        UINT32 out_off = 0;
+        while (pos < (double)n_in - 1.0) {
+          float m;
+          if (pos < 0.0) {
+            float frac = (float)(pos + 1.0);
+            m = resamp_prev + (mono_in[0] - resamp_prev) * frac;
+          } else {
+            UINT32 i0 = (UINT32)pos;
+            float frac = (float)(pos - (double)i0);
+            m = mono_in[i0] + (mono_in[i0 + 1] - mono_in[i0]) * frac;
+          }
+          cg += (tgt - cg) * (tgt > cg ? 0.008f : 0.004f);
+          tmp[out_k++] = mcc_soft_clip(m * cg, 0.72f, 0.86f);
+          if (out_k == 512) {
+            if (slot >= 0) g_renderer.push_obj(slot, tmp, 512, sx, sy, sz);
+            else           g_renderer.push_top_overflow(tmp, 512, sx, sz, out_off);
+            out_off += 512;
+            out_k = 0;
+          }
+          pos += step;
         }
-        pos += step;
+        if (out_k > 0) {
+          if (slot >= 0) g_renderer.push_obj(slot, tmp, out_k, sx, sy, sz);
+          else           g_renderer.push_top_overflow(tmp, out_k, sx, sz, out_off);
+        }
+        resamp_prev = mono_in[n_in - 1];
+        resamp_pos = pos - (double)n_in; // stays in [-1.0, 0.0) -> exact 48000 Hz output rate!
       }
-      if (out_k > 0) {
-        if (slot >= 0) g_renderer.push_obj(slot, tmp, out_k, sx, sy, sz);
-        else           g_renderer.push_top_overflow(tmp, out_k, sx, sz);
-      }
-      resamp_pos = pos - (double)n_in;
-      if (resamp_pos < 0.0) resamp_pos = 0.0;
     }
     cur_gain = cg;
     cur_dry = cd;
@@ -624,6 +747,8 @@ static void register_voice(void *v) {
     void *cur = g_tracked_voices[idx].voice;
     if (cur == v) {
       g_tracked_voices[idx].voice_vol = 1.0f;
+      g_tracked_voices[idx].last_mat_norm = 0.0f;
+      g_tracked_voices[idx].was_3d = 0;
       g_tracked_voices[idx].elev_active = 0;
       g_tracked_voices[idx].miss_cnt = 0;
       return;
@@ -633,6 +758,8 @@ static void register_voice(void *v) {
       unsigned dst = (first_tomb >= 0) ? (unsigned)first_tomb : idx;
       g_tracked_voices[dst].voice = v;
       g_tracked_voices[dst].voice_vol = 1.0f;
+      g_tracked_voices[dst].last_mat_norm = 0.0f;
+      g_tracked_voices[dst].was_3d = 0;
       g_tracked_voices[dst].elev_active = 0;
       g_tracked_voices[dst].miss_cnt = 0;
       return;
@@ -641,6 +768,8 @@ static void register_voice(void *v) {
   if (first_tomb >= 0) {
     g_tracked_voices[first_tomb].voice = v;
     g_tracked_voices[first_tomb].voice_vol = 1.0f;
+    g_tracked_voices[first_tomb].last_mat_norm = 0.0f;
+    g_tracked_voices[first_tomb].was_3d = 0;
     g_tracked_voices[first_tomb].elev_active = 0;
     g_tracked_voices[first_tomb].miss_cnt = 0;
   }
@@ -676,6 +805,7 @@ static void unregister_voice(void *v) {
 using XAudio2CreateFn = HRESULT (WINAPI *)(void **, uint32_t, uint32_t);
 using X3DCalcFn       = void (__cdecl *)(const void *, const X3DListener *, const X3DEmitter *, uint32_t, X3DDSPSettings *);
 using CreateSrcFn     = HRESULT (STDMETHODCALLTYPE *)(void *, void **, const WAVEFORMATEX *, uint32_t, float, void *, const void *, const XAUDIO2_EFFECT_CHAIN *);
+using CreateSubmixFn  = HRESULT (STDMETHODCALLTYPE *)(void *, void **, uint32_t, uint32_t, uint32_t, uint32_t, const void *, const XAUDIO2_EFFECT_CHAIN *);
 using SetVolumeFn     = HRESULT (STDMETHODCALLTYPE *)(void *, float, uint32_t);
 using SetMatrixFn     = HRESULT (STDMETHODCALLTYPE *)(void *, void *, uint32_t, uint32_t, const float *, uint32_t);
 using DestroyVoiceFn  = void (STDMETHODCALLTYPE *)(void *);
@@ -683,13 +813,276 @@ using DestroyVoiceFn  = void (STDMETHODCALLTYPE *)(void *);
 static XAudio2CreateFn o_xa2_redist = nullptr;
 static X3DCalcFn       o_x3d_redist = nullptr;
 static CreateSrcFn     o_create_src = nullptr;
+static CreateSubmixFn  o_create_sub = nullptr;
 static SetVolumeFn     o_set_vol    = nullptr;
 static SetMatrixFn     o_set_matrix = nullptr;
+static SetMatrixFn     o_set_matrix_sub = nullptr;
+static void           *g_set_matrix_src_target = nullptr;
 static DestroyVoiceFn  o_destroy_v  = nullptr;
 
+static void release_voice_slot(void *v) {
+  for (int i = 0; i < ce_atmos::MAX_DYN; ++i) {
+    if (g_slots[i].voice == v && g_slots[i].active) {
+      g_slots[i].active = 0;
+    }
+  }
+}
+
+static void clear_voice_3d_state(void *v, VoiceEntry *ve, bool snap_reset) {
+  if (ve) {
+    ve->elev_active = 0;
+    ve->miss_cnt = 0;
+    ve->ray_params.valid = 0;
+    ve->last_ray_ms = 0;
+    ve->last_hrtf_ms = 0;
+    if (snap_reset && ve->was_3d) {
+      ve->was_3d = 0;
+      ve->reset_seq++;
+    } else {
+      ve->was_3d = 0;
+    }
+  }
+  release_voice_slot(v);
+}
+
+static void update_3d_voice_routing(void *src_voice, VoiceEntry *ve,
+                                    float sx, float sy, float sz,
+                                    float ex, float ey, float ez,
+                                    float py, float dist,
+                                    float lin_vol, float vv, float mat_norm, float match_dot) {
+  InterlockedIncrement(&g_match_cnt);
+  ve->was_3d = 1;
+  ve->sx = sx;
+  ve->sz = sz;
+  ve->vol = lin_vol;
+
+  DWORD now = GetTickCount();
+
+  // Only raytrace genuinely world-space 3D voices (>= 1.8m away) so 1st-person attachments
+  // and close melee/footsteps are NEVER occluded!
+  if (g_ray.update_voice && dist >= 1.8f && dist <= 95.0f && lin_vol >= 0.012f) {
+    ve->last_ray_ms = now;
+    g_ray.update_voice((uint64_t)(uintptr_t)src_voice, g_ray_game_id, ex, ey, ez, &ve->ray_params);
+  } else if (dist < 1.8f || lin_vol < 0.005f) {
+    ve->ray_params.valid = 0;
+    ve->last_ray_ms = 0;
+  }
+
+  // Synchronous inline per-source SteamHRTF: route ALL 3D voices directly in HaloTapXAPO
+  if (g_ray.hrtf_active && g_ray.hrtf_active()) {
+    if (dist > 1.8f && dist < 150.0f && lin_vol >= 0.012f) {
+      float blen = sqrtf(sx*sx + sy*sy + sz*sz);
+      if (blen > 1e-5f) {
+        ve->hrtf_px = sx / blen;
+        ve->hrtf_py = sy / blen;
+        ve->hrtf_pz = sz / blen;
+      }
+      ve->hrtf_vol = clampf(lin_vol * 2.20f, 0.0f, 1.0f);
+      ve->last_hrtf_ms = now;
+    } else {
+      ve->last_hrtf_ms = 0;
+    }
+    return;
+  }
+
+  int existing = -1;
+  int maxd = g_renderer.max_dyn;
+  if (maxd > ce_atmos::MAX_DYN) maxd = ce_atmos::MAX_DYN;
+  for (int i = 0; i < maxd; ++i) {
+    if (g_slots[i].voice == src_voice && g_slots[i].active) { existing = i; break; }
+  }
+
+  // Home Theater: lift genuinely elevated sounds (py > 0.14 = ~8.0 deg; exit <= 0.08 = ~4.6 deg)
+  // so ear-level gunshots/dialogue keep razor-sharp native 7.1 bed directionality while balconies,
+  // catwalks, ledges, dropships, and Banshees decisively fire overhead!
+  bool is_sh = (g_renderer.output_mode == ce_atmos::MODE_STEAM_HRTF);
+  bool elev_ok = is_sh ||
+      ((existing < 0 && !ve->elev_active && py > 0.14f) || ((existing >= 0 || ve->elev_active) && py > 0.08f));
+  if (dist > 1.8f && dist < 140.0f && lin_vol >= 0.015f && elev_ok) {
+    float wet_mix = 1.0f;
+    if (!is_sh) {
+      float wt = clampf((py - 0.08f) / 0.28f, 0.0f, 1.0f);
+      wet_mix = wt * wt * (3.0f - 2.0f * wt);
+    }
+
+    ve->sx = sx; ve->sy = sy; ve->sz = sz;
+    ve->vol = lin_vol; ve->wet_mix = wet_mix;
+    ve->last_elev_ms = now;
+    ve->miss_cnt = 0;
+    ve->elev_active = 1;
+
+    // Allow elevated voices up to 140m (dropships, Banshees, Falcons) to claim free dynamic slots!
+    bool want_dyn = (dist < 140.0f && lin_vol >= 0.018f);
+    if (existing >= 0) {
+      g_slots[existing].sx = sx;
+      g_slots[existing].sy = sy;
+      g_slots[existing].sz = sz;
+      g_slots[existing].vol = lin_vol;
+      g_slots[existing].wet_mix = wet_mix;
+      g_slots[existing].last_ms = now;
+      g_slots[existing].miss_cnt = 0;
+    } else if (want_dyn) {
+      EnterCriticalSection(&g_slot_cs);
+      int slot = -1;
+      for (int i = 0; i < maxd; ++i) {
+        if (!g_slots[i].active || (now - g_slots[i].last_ms > 350)) {
+          slot = i;
+          break;
+        }
+      }
+      if (slot >= 0) {
+        if (g_slots[slot].voice != src_voice) {
+          g_slots[slot].active = 0;
+          g_slots[slot].voice = src_voice;
+          g_slots[slot].start_ms = now;
+          g_renderer.reset_obj(slot);
+        }
+        g_slots[slot].sx = sx;
+        g_slots[slot].sy = sy;
+        g_slots[slot].sz = sz;
+        g_slots[slot].vol = lin_vol;
+        g_slots[slot].wet_mix = wet_mix;
+        g_slots[slot].last_ms = now;
+        g_slots[slot].miss_cnt = 0;
+        g_slots[slot].active = 1;
+        if (InterlockedIncrement(&g_bind_logs) <= 15) {
+          logf("[ATMOS_OBJ] slot=%d voice=%p lin=%.3f (vv=%.2f mat=%.2f) dist=%.2f py=%.2f dot=%.4f pos=(%.2f,%.2f,%.2f)",
+               slot, src_voice, lin_vol, vv, mat_norm, dist, py, match_dot, sx, sy, sz);
+        }
+      }
+      LeaveCriticalSection(&g_slot_cs);
+    }
+  } else {
+    if (lin_vol < 0.008f || ++ve->miss_cnt >= 16) {
+      ve->elev_active = 0;
+      if (existing >= 0) g_slots[existing].active = 0;
+    }
+  }
+}
+
+static inline float compute_mat_norm(uint32_t srcCh, uint32_t dstCh, const float *mat) {
+  if (!mat || srcCh == 0 || srcCh > 2 || dstCh == 0 || dstCh > 8) return 0.0f;
+  float norm2 = 0.0f;
+  if (srcCh == 1) {
+    for (uint32_t c = 0; c < dstCh; ++c) norm2 += mat[c] * mat[c];
+  } else {
+    for (uint32_t c = 0; c < dstCh; ++c) {
+      float s = 0.5f * (mat[c] + mat[dstCh + c]);
+      norm2 += s * s;
+    }
+  }
+  return sqrtf(norm2);
+}
+
+static inline void capture_mix_matrix(uint32_t srcCh, uint32_t dstCh, const float *mat) {
+  if (!tl_in_mix || !mat) return;
+  if ((srcCh == 1 || srcCh == 2) && dstCh >= 2 && dstCh <= 8) {
+    float mn = compute_mat_norm(srcCh, dstCh, mat);
+    tl_mix_mat_seen = 1;
+    if (mn > tl_mix_mat_any_max) tl_mix_mat_any_max = mn;
+    if ((dstCh == 6 || dstCh == 8) && mn > tl_mix_mat68_max) tl_mix_mat68_max = mn;
+  }
+}
+
+static void *safe_read_ptr(const void *base, size_t off) {
+  if (!base) return nullptr;
+  __try {
+    return *(void *const *)((const uint8_t *)base + off);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return nullptr;
+  }
+}
+
+static uintptr_t hk_apply_voice_mix_impl(ApplyVoiceMixFn orig, void *a1, void *a2, void *blam_voice,
+                                         void *mix_info, void *dsp_slot, size_t src_off, size_t dsp_off) {
+  void *src_voice = safe_read_ptr(blam_voice, src_off);
+  int prev_in = tl_in_mix;
+  void *prev_sv = tl_mix_src_voice;
+  int prev_vs = tl_mix_vol_seen;
+  float prev_v = tl_mix_vol;
+  int prev_ms = tl_mix_mat_seen;
+  float prev_m68 = tl_mix_mat68_max;
+  float prev_ma = tl_mix_mat_any_max;
+
+  tl_in_mix = 1;
+  tl_mix_src_voice = src_voice;
+  tl_mix_vol_seen = 0;
+  tl_mix_vol = 0.0f;
+  tl_mix_mat_seen = 0;
+  tl_mix_mat68_max = 0.0f;
+  tl_mix_mat_any_max = 0.0f;
+
+  uintptr_t ret = orig(a1, a2, blam_voice, mix_info, dsp_slot);
+
+  int got_vol = tl_mix_vol_seen;
+  float cap_vol = tl_mix_vol;
+  int got_mat = tl_mix_mat_seen;
+  float cap_m68 = tl_mix_mat68_max;
+  float cap_ma = tl_mix_mat_any_max;
+
+  tl_in_mix = prev_in;
+  tl_mix_src_voice = prev_sv;
+  tl_mix_vol_seen = prev_vs;
+  tl_mix_vol = prev_v;
+  tl_mix_mat_seen = prev_ms;
+  tl_mix_mat68_max = prev_m68;
+  tl_mix_mat_any_max = prev_ma;
+
+  if (!src_voice || !g_renderer.active) return ret;
+  VoiceEntry *ve = find_tracked_voice(src_voice);
+  if (!ve) return ret;
+
+  if (!dsp_slot) {
+    // 100% certain 2D / 1st-person gunshot / reload / UI / music voice:
+    // immediately clear ALL 3D/ray/elevation state & snap-reset XAPO if recycled from 3D!
+    InterlockedIncrement(&g_mix_2d_cnt);
+    clear_voice_3d_state(src_voice, ve, true);
+    return ret;
+  }
+
+  InterlockedIncrement(&g_mix_3d_cnt);
+  X3DMapEntry entry{};
+  void *dsp_ptr = (uint8_t *)dsp_slot + dsp_off;
+  if (!lookup_x3d_entry(dsp_ptr, entry, GetTickCount64()) || entry.dist < 1.8f) {
+    clear_voice_3d_state(src_voice, ve, true);
+    return ret;
+  }
+
+  float vv = got_vol ? cap_vol : ve->voice_vol;
+  float mn = 0.0f;
+  if (got_mat) {
+    mn = (cap_m68 > 0.0f) ? cap_m68 : cap_ma;
+    ve->last_mat_norm = mn;
+  } else if (got_vol && vv > 0.001f) {
+    mn = ve->last_mat_norm;
+  }
+  float lin_vol = clampf(vv * mn, 0.0f, 1.5f);
+  update_3d_voice_routing(src_voice, ve,
+                          entry.sx, entry.sy, entry.sz,
+                          entry.ex, entry.ey, entry.ez,
+                          entry.py, entry.dist,
+                          lin_vol, vv, mn, 1.0f);
+  return ret;
+}
+
+static uintptr_t __fastcall hk_mix_h3(void *a1, void *a2, void *v, void *mi, void *ds) {
+  return hk_apply_voice_mix_impl(o_mix_h3, a1, a2, v, mi, ds, 0x08, 0x98);
+}
+static uintptr_t __fastcall hk_mix_odst(void *a1, void *a2, void *v, void *mi, void *ds) {
+  return hk_apply_voice_mix_impl(o_mix_odst, a1, a2, v, mi, ds, 0x08, 0x98);
+}
+static uintptr_t __fastcall hk_mix_reach(void *a1, void *a2, void *v, void *mi, void *ds) {
+  return hk_apply_voice_mix_impl(o_mix_reach, a1, a2, v, mi, ds, 0x10, 0x98);
+}
+
 static HRESULT STDMETHODCALLTYPE hk_set_volume(void *self, float vol, uint32_t op) {
+  float cv = clampf(vol, 0.0f, 2.0f);
   VoiceEntry *ve = find_tracked_voice(self);
-  if (ve) ve->voice_vol = clampf(vol, 0.0f, 2.0f);
+  if (ve) ve->voice_vol = cv;
+  if (tl_in_mix && (self == tl_mix_src_voice || !tl_mix_vol_seen)) {
+    tl_mix_vol = cv;
+    tl_mix_vol_seen = 1;
+  }
   return o_set_vol(self, vol, op);
 }
 
@@ -698,9 +1091,21 @@ static void STDMETHODCALLTYPE hk_destroy_voice(void *self) {
   o_destroy_v(self);
 }
 
+static HRESULT STDMETHODCALLTYPE hk_set_matrix_submix(void *self, void *dest, uint32_t srcCh, uint32_t dstCh,
+                                                      const float *mat, uint32_t op) {
+  capture_mix_matrix(srcCh, dstCh, mat);
+  return o_set_matrix_sub(self, dest, srcCh, dstCh, mat, op);
+}
+
 static HRESULT STDMETHODCALLTYPE hk_set_matrix(void *self, void *dest, uint32_t srcCh, uint32_t dstCh,
                                                const float *mat, uint32_t op) {
-  if (tl_rem > 0 && (srcCh == 1 || srcCh == 2) && (dstCh == 6 || dstCh == 8) && mat && g_renderer.active) {
+  if (tl_in_mix) {
+    capture_mix_matrix(srcCh, dstCh, mat);
+    return o_set_matrix(self, dest, srcCh, dstCh, mat, op);
+  }
+  // Fallback dot-product matcher ONLY runs if exact apply_voice_mix hook is not active!
+  if (!g_mix_hook_active.load(std::memory_order_relaxed) &&
+      tl_rem > 0 && (srcCh == 1 || srcCh == 2) && (dstCh == 6 || dstCh == 8) && mat && g_renderer.active) {
     tl_in_mat = 1;
     VoiceEntry *ve = find_tracked_voice(self);
     if (ve) {
@@ -713,9 +1118,10 @@ static HRESULT STDMETHODCALLTYPE hk_set_matrix(void *self, void *dest, uint32_t 
       float norm2 = 0.0f;
       for (uint32_t c = 0; c < dstCh; ++c) norm2 += sum[c] * sum[c];
       if (norm2 > 0.0004f) {
+        bool pure_2d_stereo = (srcCh == 2 && fabsf(mat[0] - mat[dstCh + 1]) < 1e-4f &&
+                               fabsf(mat[1]) < 1e-5f && fabsf(mat[dstCh]) < 1e-5f &&
+                               (sum[4] + sum[5]) < 1e-5f && (dstCh < 8 || (sum[6] + sum[7]) < 1e-5f));
         float mat_norm = sqrtf(norm2);
-        // Compare 4 directional channels (FL=0, FR=1, BL=4(+SL=6), BR=5(+SR=7)), ignoring
-        // Center/LFE which Halo 3/ODST/Reach modify for gunshots, grenades, and explosions!
         float m4[4] = {
           sum[0],
           sum[1],
@@ -723,14 +1129,12 @@ static HRESULT STDMETHODCALLTYPE hk_set_matrix(void *self, void *dest, uint32_t 
           dstCh == 8 ? (sum[5] + sum[7]) : sum[5]
         };
         float n4 = m4[0]*m4[0] + m4[1]*m4[1] + m4[2]*m4[2] + m4[3]*m4[3];
-        if (n4 > 1e-6f) {
+        if (!pure_2d_stereo && n4 > 1e-6f) {
           float inv4 = 1.0f / sqrtf(n4);
           m4[0] *= inv4; m4[1] *= inv4; m4[2] *= inv4; m4[3] *= inv4;
 
           int best = -1;
-          // Strict 0.985 dot threshold prevents 2D first-person gunshots, music, and UI matrices from
-          // EVER falsely matching a 3D X3DAudio entry (fixes Reach 1st-person gunshots & random cutouts!)
-          float best_dot = 0.985f;
+          float best_dot = 0.970f;
           for (int k = 0; k < tl_cnt; ++k) {
             if (!tl_batch[k].valid) continue;
             float dot = m4[0]*tl_batch[k].sig4[0] + m4[1]*tl_batch[k].sig4[1] +
@@ -746,117 +1150,13 @@ static HRESULT STDMETHODCALLTYPE hk_set_matrix(void *self, void *dest, uint32_t 
             BatchX3D &b = tl_batch[best];
             b.valid = 0;
             tl_rem--;
-            InterlockedIncrement(&g_match_cnt);
-
-            float py = b.py;
-            float dist = b.dist;
             float vv = ve->voice_vol;
-            float real_vol = (vv > 0.0005f) ? clampf(sqrtf(vv) * mat_norm * 0.85f, 0.0f, 1.0f) : 0.0f;
-
-            // Only raytrace genuinely world-space 3D voices (>= 1.8m away) so 1st-person weapon shots,
-            // reloads, melee, and player footsteps in Halo 3/ODST/Reach are NEVER occluded or chopped!
-            ve->sx = b.sx; ve->sz = b.sz;
-            ve->vol = real_vol;
-            if (g_ray.update_voice && dist >= 1.8f && dist <= 90.0f && real_vol >= 0.01f) {
-              ve->last_ray_ms = GetTickCount();
-              g_ray.update_voice((uint64_t)(uintptr_t)self, g_ray_game_id, b.ex, b.ey, b.ez, &ve->ray_params);
-            } else if (dist < 1.8f) {
-              ve->ray_params.valid = 0;
-              ve->last_ray_ms = 0;
-            }
-
-            // Synchronous inline per-source SteamHRTF: route ALL 3D voices (every elevation: front/back/below/above)
-            // directly in HaloTapXAPO without touching the 64-slot pool or second WASAPI stream!
-            if (g_ray.hrtf_active && g_ray.hrtf_active()) {
-              if (dist > 1.8f && dist < 150.0f && real_vol >= 0.02f) {
-                float blen = sqrtf(b.sx*b.sx + b.sy*b.sy + b.sz*b.sz);
-                if (blen > 1e-5f) {
-                  ve->hrtf_px = b.sx / blen;
-                  ve->hrtf_py = b.sy / blen;
-                  ve->hrtf_pz = b.sz / blen;
-                }
-                ve->hrtf_vol = real_vol;
-                ve->last_hrtf_ms = GetTickCount();
-              } else {
-                ve->last_hrtf_ms = 0;
-              }
-              return o_set_matrix(self, dest, srcCh, dstCh, mat, op);
-            }
-
-            int existing = -1;
-            int maxd = g_renderer.max_dyn;
-            if (maxd > ce_atmos::MAX_DYN) maxd = ce_atmos::MAX_DYN;
-            for (int i = 0; i < maxd; ++i) {
-              if (g_slots[i].voice == self && g_slots[i].active) { existing = i; break; }
-            }
-
-            // Home Theater: only lift genuinely elevated sounds (py > 0.22 = ~13 deg; exit < 0.14)
-            // so ear-level horizontal gunshots & dialogue keep 100% razor-sharp native 7.1 directionality!
-            bool is_sh = (g_renderer.output_mode == ce_atmos::MODE_STEAM_HRTF);
-            bool elev_ok = is_sh ||
-                ((existing < 0 && !ve->elev_active && py > 0.22f) || ((existing >= 0 || ve->elev_active) && py > 0.14f));
-            if (dist > 1.8f && dist < 120.0f && real_vol >= 0.03f && elev_ok) {
-              float wet_mix = 1.0f;
-              if (!is_sh) {
-                float wt = clampf((py - 0.14f) / 0.44f, 0.0f, 1.0f);
-                wet_mix = wt * wt * (3.0f - 2.0f * wt);
-              }
-              DWORD now = GetTickCount();
-
-              ve->sx = b.sx; ve->sy = b.sy; ve->sz = b.sz;
-              ve->vol = real_vol; ve->wet_mix = wet_mix;
-              ve->last_elev_ms = now;
-              ve->miss_cnt = 0;
-              ve->elev_active = 1;
-
-              bool want_dyn = (dist < 45.0f && real_vol >= 0.04f);
-              if (existing >= 0) {
-                g_slots[existing].sx = b.sx;
-                g_slots[existing].sy = b.sy;
-                g_slots[existing].sz = b.sz;
-                g_slots[existing].vol = real_vol;
-                g_slots[existing].wet_mix = wet_mix;
-                g_slots[existing].last_ms = now;
-                g_slots[existing].miss_cnt = 0;
-              } else if (want_dyn) {
-                // NEVER steal an active playing slot mid-sound (prevents choppy cut-outs!);
-                // if all 20 dynamic slots are busy, let this voice route seamlessly via top_bed!
-                EnterCriticalSection(&g_slot_cs);
-                int slot = -1;
-                for (int i = 0; i < maxd; ++i) {
-                  if (!g_slots[i].active || (now - g_slots[i].last_ms > 400)) {
-                    slot = i;
-                    break;
-                  }
-                }
-                if (slot >= 0) {
-                  if (g_slots[slot].voice != self) {
-                    g_slots[slot].active = 0;
-                    g_slots[slot].voice = self;
-                    g_slots[slot].start_ms = now;
-                    g_renderer.reset_obj(slot);
-                  }
-                  g_slots[slot].sx = b.sx;
-                  g_slots[slot].sy = b.sy;
-                  g_slots[slot].sz = b.sz;
-                  g_slots[slot].vol = real_vol;
-                  g_slots[slot].wet_mix = wet_mix;
-                  g_slots[slot].last_ms = now;
-                  g_slots[slot].miss_cnt = 0;
-                  g_slots[slot].active = 1;
-                  if (InterlockedIncrement(&g_bind_logs) <= 15) {
-                    logf("[ATMOS_OBJ] slot=%d voice=%p vol=%.3f dist=%.2f dot=%.4f pos=(%.2f,%.2f,%.2f)",
-                         slot, self, real_vol, dist, best_dot, b.sx, b.sy, b.sz);
-                  }
-                }
-                LeaveCriticalSection(&g_slot_cs);
-              }
-            } else {
-              if (++ve->miss_cnt >= 24) {
-                ve->elev_active = 0;
-                if (existing >= 0) g_slots[existing].active = 0;
-              }
-            }
+            float lin_vol = clampf(vv * mat_norm, 0.0f, 1.5f);
+            update_3d_voice_routing(self, ve,
+                                    b.sx, b.sy, b.sz,
+                                    b.ex, b.ey, b.ez,
+                                    b.py, b.dist,
+                                    lin_vol, vv, mat_norm, best_dot);
           }
         }
       }
@@ -873,6 +1173,8 @@ static FlushVoiceFn o_flush_v = nullptr;
 static void reset_recycled_voice(void *self) {
   VoiceEntry *ve = find_tracked_voice(self);
   if (ve) {
+    ve->last_mat_norm = 0.0f;
+    ve->was_3d = 0;
     ve->elev_active = 0;
     ve->miss_cnt = 0;
     ve->ray_params.valid = 0;
@@ -880,11 +1182,7 @@ static void reset_recycled_voice(void *self) {
     ve->last_hrtf_ms = 0;
     ve->reset_seq++;
   }
-  for (int i = 0; i < ce_atmos::MAX_DYN; ++i) {
-    if (g_slots[i].voice == self && g_slots[i].active) {
-      g_slots[i].active = 0;
-    }
-  }
+  release_voice_slot(self);
 }
 
 static HRESULT STDMETHODCALLTYPE hk_stop_voice(void *self, uint32_t flags, uint32_t op) {
@@ -909,6 +1207,7 @@ static void hook_voice_vtbl(void *voice) {
   if (!o_set_matrix && vtbl[16]) {
     if (MH_CreateHook(vtbl[16], (void *)hk_set_matrix, (void **)&o_set_matrix) == MH_OK) {
       MH_EnableHook(vtbl[16]);
+      g_set_matrix_src_target = vtbl[16];
       logf("[ok] hooked IXAudio2Voice::SetOutputMatrix @ %p", vtbl[16]);
     }
   }
@@ -993,6 +1292,22 @@ static HRESULT STDMETHODCALLTYPE hk_create_src(void *self, void **ppVoice, const
   return hr;
 }
 
+static HRESULT STDMETHODCALLTYPE hk_create_submix(void *self, void **ppSubmix, uint32_t inCh, uint32_t inRate,
+                                                  uint32_t flags, uint32_t stage, const void *sends,
+                                                  const XAUDIO2_EFFECT_CHAIN *fx) {
+  HRESULT hr = o_create_sub(self, ppSubmix, inCh, inRate, flags, stage, sends, fx);
+  if (SUCCEEDED(hr) && ppSubmix && *ppSubmix && !o_set_matrix_sub) {
+    void **vtbl = *(void ***)(*ppSubmix);
+    if (vtbl && vtbl[16] && vtbl[16] != g_set_matrix_src_target) {
+      if (MH_CreateHook(vtbl[16], (void *)hk_set_matrix_submix, (void **)&o_set_matrix_sub) == MH_OK) {
+        MH_EnableHook(vtbl[16]);
+        logf("[ok] hooked IXAudio2SubmixVoice::SetOutputMatrix @ %p", vtbl[16]);
+      }
+    }
+  }
+  return hr;
+}
+
 static HRESULT WINAPI hk_xa2_redist(void **pp, uint32_t f, uint32_t p) {
   HRESULT hr = o_xa2_redist(pp, f, p);
   char caller[64]{};
@@ -1000,19 +1315,27 @@ static HRESULT WINAPI hk_xa2_redist(void **pp, uint32_t f, uint32_t p) {
     logf("[XAudio2Create] caller=%s hr=0x%08lx xa2=%p", caller, (unsigned long)hr, pp ? *pp : nullptr);
     if (_stricmp(g_last_game, caller) != 0) {
       strncpy_s(g_last_game, caller, _TRUNCATE);
-      if (_stricmp(caller, "halo3odst.dll") == 0)      g_ray_game_id = MCC_GAME_ODST;
-      else if (_stricmp(caller, "haloreach.dll") == 0) g_ray_game_id = MCC_GAME_REACH;
-      else                                             g_ray_game_id = MCC_GAME_HALO3;
+      if (_stricmp(caller, "halo3odst.dll") == 0) {
+        g_ray_game_id = MCC_GAME_ODST;
+        g_need_mix_odst.store(true, std::memory_order_relaxed);
+      } else if (_stricmp(caller, "haloreach.dll") == 0) {
+        g_ray_game_id = MCC_GAME_REACH;
+        g_need_mix_reach.store(true, std::memory_order_relaxed);
+      } else {
+        g_ray_game_id = MCC_GAME_HALO3;
+        g_need_mix_h3.store(true, std::memory_order_relaxed);
+      }
       EnterCriticalSection(&g_slot_cs);
       memset(g_slots, 0, sizeof(g_slots));
       memset(g_tracked_voices, 0, sizeof(g_tracked_voices));
+      memset(g_x3d_map, 0, sizeof(g_x3d_map));
       LeaveCriticalSection(&g_slot_cs);
       g_src_logs = 0;
       g_x3d_logs = 0;
       g_bind_logs = 0;
       g_tap_logs = 0;
       g_obs_logs = 0;
-      logf("[SWITCH] Switched active XAudio2 game to %s (cleared voice/slot tables)", caller);
+      logf("[SWITCH] Switched active XAudio2 game to %s (cleared voice/slot/x3d tables)", caller);
     }
     if (SUCCEEDED(hr) && pp && *pp) {
       void **vtbl = *(void ***)(*pp);
@@ -1020,6 +1343,12 @@ static HRESULT WINAPI hk_xa2_redist(void **pp, uint32_t f, uint32_t p) {
         if (MH_CreateHook(vtbl[5], (void *)hk_create_src, (void **)&o_create_src) == MH_OK) {
           MH_EnableHook(vtbl[5]);
           logf("[ok] hooked IXAudio2::CreateSourceVoice @ %p", vtbl[5]);
+        }
+      }
+      if (!o_create_sub && vtbl[6]) {
+        if (MH_CreateHook(vtbl[6], (void *)hk_create_submix, (void **)&o_create_sub) == MH_OK) {
+          MH_EnableHook(vtbl[6]);
+          logf("[ok] hooked IXAudio2::CreateSubmixVoice @ %p", vtbl[6]);
         }
       }
     }
@@ -1041,7 +1370,11 @@ static void __cdecl hk_x3d_redist(const void *inst, const X3DListener *lis, cons
   float dy = em->Position.y - lis->Position.y;
   float dz = em->Position.z - lis->Position.z;
   float dist = sqrtf(dx*dx + dy*dy + dz*dz);
-  if (dist < 0.05f) return;
+  ULONGLONG now_ms = GetTickCount64();
+  if (dist < 0.05f) {
+    store_x3d_entry(dsp, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, dist, 0, now_ms);
+    return;
+  }
 
   // X3DAudio listener basis (left-handed: right = up x front)
   float fx = lis->OrientFront.x, fy = lis->OrientFront.y, fz = lis->OrientFront.z;
@@ -1082,13 +1415,13 @@ static void __cdecl hk_x3d_redist(const void *inst, const X3DListener *lis, cons
   float len = sqrtf(px*px + py*py + pz*pz);
   if (len > 1e-5f) { px /= len; py /= len; pz /= len; }
 
-  // Home Theater: map genuinely elevated sounds (py > 0.14) cleanly onto upper-hemisphere unit sphere
-  // (y = 0.42..0.98, radius = 1.0) so physical overhead speakers fire loud & clear without 1/r attenuation!
+  // Home Theater: map genuinely elevated sounds (py > 0.08) cleanly onto upper-hemisphere unit sphere
+  // (y = 0.48..0.98, radius = 1.0) so physical overhead speakers fire loud & clear without 1/r attenuation!
   float sy = g_renderer.is_headphones ? py : 0.0f;
   float sx = px, sz = pz;
-  if (!g_renderer.is_headphones && py > 0.14f) {
-    float t = clampf((py - 0.14f) / 0.56f, 0.0f, 1.0f);
-    float dome_y = 0.42f + 0.56f * powf(t, 0.72f);
+  if (!g_renderer.is_headphones && py > 0.08f) {
+    float t = clampf((py - 0.08f) / 0.42f, 0.0f, 1.0f);
+    float dome_y = 0.48f + 0.50f * powf(t, 0.65f);
     float dome_h = sqrtf(fmaxf(0.0f, 1.0f - dome_y * dome_y));
     float hlen = sqrtf(px*px + pz*pz);
     if (hlen > 1e-5f) { sx = (px / hlen) * dome_h; sz = (pz / hlen) * dome_h; }
@@ -1100,30 +1433,35 @@ static void __cdecl hk_x3d_redist(const void *inst, const X3DListener *lis, cons
     : 1.0f;
   sx *= rad; sy *= rad; sz *= rad;
 
-  uint32_t dstCh = dsp->DstChannelCount;
-  float s8[8]{};
-  if (dsp->SrcChannelCount == 1) {
-    for (uint32_t c = 0; c < dstCh; ++c) s8[c] = dsp->pMatrixCoefficients[c];
-  } else {
-    for (uint32_t c = 0; c < dstCh; ++c) s8[c] = 0.5f * (dsp->pMatrixCoefficients[c] + dsp->pMatrixCoefficients[dstCh + c]);
-  }
-  float m4[4] = {
-    s8[0],
-    s8[1],
-    dstCh == 8 ? (s8[4] + s8[6]) : s8[4],
-    dstCh == 8 ? (s8[5] + s8[7]) : s8[5]
-  };
-  float n4 = m4[0]*m4[0] + m4[1]*m4[1] + m4[2]*m4[2] + m4[3]*m4[3];
-  if (n4 > 1e-6f && tl_cnt < TL_BATCH_N) {
-    float inv4 = 1.0f / sqrtf(n4);
-    BatchX3D &b = tl_batch[tl_cnt++];
-    for (int c = 0; c < 4; ++c) b.sig4[c] = m4[c] * inv4;
-    b.sx = sx; b.sy = sy; b.sz = sz;
-    b.ex = em_world.x; b.ey = em_world.y; b.ez = em_world.z;
-    b.py = py;
-    b.dist = dist;
-    b.valid = 1;
-    tl_rem++;
+  // Store exact 1-to-1 entry keyed by X3DDSPSettings* for apply_voice_mix hooks!
+  store_x3d_entry(dsp, sx, sy, sz, em_world.x, em_world.y, em_world.z, py, dist, 1, now_ms);
+
+  if (!g_mix_hook_active.load(std::memory_order_relaxed)) {
+    uint32_t dstCh = dsp->DstChannelCount;
+    float s8[8]{};
+    if (dsp->SrcChannelCount == 1) {
+      for (uint32_t c = 0; c < dstCh; ++c) s8[c] = dsp->pMatrixCoefficients[c];
+    } else {
+      for (uint32_t c = 0; c < dstCh; ++c) s8[c] = 0.5f * (dsp->pMatrixCoefficients[c] + dsp->pMatrixCoefficients[dstCh + c]);
+    }
+    float m4[4] = {
+      s8[0],
+      s8[1],
+      dstCh == 8 ? (s8[4] + s8[6]) : s8[4],
+      dstCh == 8 ? (s8[5] + s8[7]) : s8[5]
+    };
+    float n4 = m4[0]*m4[0] + m4[1]*m4[1] + m4[2]*m4[2] + m4[3]*m4[3];
+    if (n4 > 1e-6f && tl_cnt < TL_BATCH_N) {
+      float inv4 = 1.0f / sqrtf(n4);
+      BatchX3D &b = tl_batch[tl_cnt++];
+      for (int c = 0; c < 4; ++c) b.sig4[c] = m4[c] * inv4;
+      b.sx = sx; b.sy = sy; b.sz = sz;
+      b.ex = em_world.x; b.ey = em_world.y; b.ez = em_world.z;
+      b.py = py;
+      b.dist = dist;
+      b.valid = 1;
+      tl_rem++;
+    }
   }
 
   if (py > 0.15f && InterlockedIncrement(&g_x3d_logs) <= 10) {
@@ -1159,33 +1497,88 @@ static DWORD WINAPI worker_proc(LPVOID) {
         }
       }
     }
-    // Hook observer_globals_set_tls in halo3/halo3odst/haloreach when loaded to capture world camera
-    auto try_hook_obs = [&](const wchar_t *dll, uintptr_t rva, void *detour, void **orig_fn, void **hook_addr, void *volatile *obs_ptr) {
+    // Lazy-hook observer_globals_set_tls ONLY when that game is actually running X3DAudioCalculate
+    // AND the zero-hook TLS reader hasn't found obs yet — NEVER hook game DLLs during MCC's menu scan!
+    // Also NEVER call MH_RemoveHook on an unloaded DLL address (all 6 Halo DLLs share ImageBase=0x180000000,
+    // so removing a hook after halo3/odst/reach unloads would overwrite halo4.dll's live .text section!).
+    auto safe_unhook_game = [&](const wchar_t *dll, void **hook_addr, void **orig_fn, void *volatile *obs_ptr, std::atomic<bool> &need_flag) {
+      if (!*hook_addr) return;
+      HMODULE cur = nullptr, gm = GetModuleHandleW(dll);
+      if (gm && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   (LPCWSTR)*hook_addr, &cur) && cur == gm) {
+        __try {
+          if (*(const uint8_t *)(*hook_addr) == 0xE9) {
+            MH_DisableHook(*hook_addr);
+            MH_RemoveHook(*hook_addr);
+          }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+      }
+      *hook_addr = nullptr; *orig_fn = nullptr; *obs_ptr = nullptr;
+      need_flag.store(false, std::memory_order_relaxed);
+    };
+    auto try_hook_obs = [&](const wchar_t *dll, uintptr_t rva, void *detour, void **orig_fn, void **hook_addr, void *volatile *obs_ptr, std::atomic<bool> &need_flag) {
       HMODULE gm = GetModuleHandleW(dll);
       if (gm) {
+        if (!need_flag.load(std::memory_order_relaxed)) return;
         void *addr = (uint8_t *)gm + rva;
         bool need_rehook = (*hook_addr != addr) ||
                            (((const uint8_t *)addr)[0] == 0x8B && ((const uint8_t *)addr)[1] == 0x15);
         if (need_rehook) {
-          if (*hook_addr) { MH_DisableHook(*hook_addr); MH_RemoveHook(*hook_addr); *hook_addr = nullptr; *orig_fn = nullptr; }
+          if (*hook_addr && *hook_addr != addr) safe_unhook_game(dll, hook_addr, orig_fn, obs_ptr, need_flag);
           // Verify prologue starts with mov edx, [rip+...] (0x8B 0x15)
           if (((const uint8_t *)addr)[0] == 0x8B && ((const uint8_t *)addr)[1] == 0x15) {
-            MH_RemoveHook(addr); // clear stale MinHook entry if DLL reloaded at the exact same base!
             if (MH_CreateHook(addr, detour, orig_fn) == MH_OK && MH_EnableHook(addr) == MH_OK) {
               *hook_addr = addr;
               *obs_ptr = nullptr;
-              logf("[ok] hooked %S observer_set_tls @ RVA 0x%Ix", dll, rva);
+              logf("[ok] lazily hooked %S observer_set_tls @ RVA 0x%Ix", dll, rva);
             }
           }
         }
       } else if (*hook_addr) {
-        MH_RemoveHook(*hook_addr);
+        // DLL already unloaded: NEVER call MH_RemoveHook on its old address (could now be halo4.dll at 0x180000000!)
         *hook_addr = nullptr; *orig_fn = nullptr; *obs_ptr = nullptr;
+        need_flag.store(false, std::memory_order_relaxed);
       }
     };
-    try_hook_obs(L"halo3.dll",     0x17DF04, (void *)hk_obs_h3,    (void **)&o_obs_h3,    &g_obs_hook_h3,    &g_obs_h3);
-    try_hook_obs(L"halo3odst.dll", 0x1ACAB0, (void *)hk_obs_odst,  (void **)&o_obs_odst,  &g_obs_hook_odst,  &g_obs_odst);
-    try_hook_obs(L"haloreach.dll", 0x0C773C, (void *)hk_obs_reach, (void **)&o_obs_reach, &g_obs_hook_reach, &g_obs_reach);
+    try_hook_obs(L"halo3.dll",     0x17DF04, (void *)hk_obs_h3,    (void **)&o_obs_h3,    &g_obs_hook_h3,    &g_obs_h3,    g_need_obs_h3);
+    try_hook_obs(L"halo3odst.dll", 0x1ACAB0, (void *)hk_obs_odst,  (void **)&o_obs_odst,  &g_obs_hook_odst,  &g_obs_odst,  g_need_obs_odst);
+    try_hook_obs(L"haloreach.dll", 0x0C773C, (void *)hk_obs_reach, (void **)&o_obs_reach, &g_obs_hook_reach, &g_obs_reach, g_need_obs_reach);
+
+    // Byte-verified lazy hooks for apply_voice_mix (exact 1-to-1 IXAudio2SourceVoice <-> X3DDSPSettings!).
+    // Armed ONLY when that game calls XAudio2Create, and NEVER calls MH_RemoveHook on an unloaded DLL
+    // (all 6 Halo DLLs share ImageBase=0x180000000).
+    static const uint8_t kMixPrologueH3[12]    = { 0x48,0x8B,0xC4,0x48,0x89,0x58,0x20,0x4C,0x89,0x40,0x18,0x48 };
+    static const uint8_t kMixPrologueReach[12] = { 0x48,0x8B,0xC4,0x48,0x89,0x58,0x08,0x55,0x56,0x57,0x41,0x54 };
+    auto try_hook_mix = [&](const wchar_t *dll, uintptr_t rva, const uint8_t *prologue,
+                            void *detour, void **orig_fn, void **hook_addr, std::atomic<bool> &need_flag) {
+      HMODULE gm = GetModuleHandleW(dll);
+      if (gm) {
+        if (!need_flag.load(std::memory_order_relaxed)) return;
+        void *addr = (uint8_t *)gm + rva;
+        bool match_orig = false;
+        __try { match_orig = (memcmp(addr, prologue, 12) == 0); } __except (EXCEPTION_EXECUTE_HANDLER) { match_orig = false; }
+        if (*hook_addr != addr || match_orig) {
+          if (match_orig) {
+            // Safe to clear any stale MinHook entry from a prior load of THIS exact DLL since prologue is untouched
+            MH_RemoveHook(addr);
+            if (MH_CreateHook(addr, detour, orig_fn) == MH_OK && MH_EnableHook(addr) == MH_OK) {
+              *hook_addr = addr;
+              g_mix_hook_active.store(1, std::memory_order_release);
+              logf("[ok] lazily hooked %S apply_voice_mix @ RVA 0x%Ix (exact 1-to-1 voice binding)", dll, rva);
+            }
+          }
+        }
+      } else if (*hook_addr) {
+        // DLL unloaded: NEVER call MH_RemoveHook on old address (could now be halo4.dll at 0x180000000!)
+        *hook_addr = nullptr;
+        *orig_fn = nullptr;
+        need_flag.store(false, std::memory_order_relaxed);
+      }
+    };
+    try_hook_mix(L"halo3.dll",     0x1D4E54, kMixPrologueH3,    (void *)hk_mix_h3,    (void **)&o_mix_h3,    &g_mix_hook_h3,    g_need_mix_h3);
+    try_hook_mix(L"halo3odst.dll", 0x209654, kMixPrologueH3,    (void *)hk_mix_odst,  (void **)&o_mix_odst,  &g_mix_hook_odst,  g_need_mix_odst);
+    try_hook_mix(L"haloreach.dll", 0x177CEC, kMixPrologueReach, (void *)hk_mix_reach, (void **)&o_mix_reach, &g_mix_hook_reach, g_need_mix_reach);
+    g_mix_hook_active.store((g_mix_hook_h3 || g_mix_hook_odst || g_mix_hook_reach) ? 1 : 0, std::memory_order_relaxed);
 
     // Release spatial audio stream if Halo 3 / ODST / Reach all unloaded (frees Atmos budget for CE/H4!)
     if (g_renderer.active &&
@@ -1196,6 +1589,7 @@ static DWORD WINAPI worker_proc(LPVOID) {
       EnterCriticalSection(&g_slot_cs);
       memset(g_slots, 0, sizeof(g_slots));
       memset(g_tracked_voices, 0, sizeof(g_tracked_voices));
+      memset(g_x3d_map, 0, sizeof(g_x3d_map));
       LeaveCriticalSection(&g_slot_cs);
       g_last_game[0] = 0;
       g_renderer.stop();
@@ -1206,14 +1600,16 @@ static DWORD WINAPI worker_proc(LPVOID) {
       LONG x3 = InterlockedExchange(&g_x3d_cnt, 0);
       LONG mt = InterlockedExchange(&g_mat_cnt, 0);
       LONG mc = InterlockedExchange(&g_match_cnt, 0);
+      LONG m2 = InterlockedExchange(&g_mix_2d_cnt, 0);
+      LONG m3 = InterlockedExchange(&g_mix_3d_cnt, 0);
       LONG tp = InterlockedExchange(&g_tap_cnt, 0);
       LONG psh = InterlockedExchange(&g_renderer.stat_pushes, 0);
       LONG top = InterlockedExchange(&g_renderer.stat_top_pushes, 0);
       LONG und = InterlockedExchange(&g_renderer.stat_obj_under, 0);
       LONG pk  = InterlockedExchange(&g_renderer.stat_obj_active_peak, 0);
-      if (x3 || tp || psh || top) {
-        logf("[STATS 5s] x3d=%ld match=%ld taps=%ld dyn=%ld topBed=%ld peakDyn=%ld obj_under=%ld",
-             x3, mc, tp, psh, top, pk, und);
+      if (x3 || tp || psh || top || m2 || m3) {
+        logf("[STATS 5s] x3d=%ld match=%ld mix3d=%ld mix2d=%ld taps=%ld dyn=%ld topBed=%ld peakDyn=%ld obj_under=%ld",
+             x3, mc, m3, m2, tp, psh, top, pk, und);
       }
     }
     Sleep(50);

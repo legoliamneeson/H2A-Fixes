@@ -28,6 +28,7 @@
 #include <MinHook.h>
 #include <phonon.h>
 #include "mcc_ray_audio.h"
+#include "mcc_ray_dsp.h"
 #include "mcc_mram.h"
 #include "mcc_ray_telemetry.h"
 #include "wasapi_steam_hrtf.h"
@@ -48,6 +49,8 @@ struct RayConfig {
     float diffraction_strength = 0.85f;
     float ceiling_refl_gain = 1.35f;
     float late_reverb_gain = 1.0f;
+    float env_clearance_m = 7.5f;       // Emitter-side ray t_near (meters) for geometry-embedded scenery/machines
+    float env_transition_m = 6.0f;      // Smooth spatial fade-in band (meters) past env_clearance_m
     // Live [Mixing] controls (hot-reloaded in ~200ms via MCCAudioTuner.exe!)
     float hf_clarity = 1.15f;           // 0.50..1.50 high-frequency air/clarity tilt
     float wall_lpf_hz = 2000.0f;        // 700..4000 Hz wall-muffling LPF target
@@ -167,6 +170,7 @@ struct VoiceSlot {
     std::atomic<uint64_t> key{0};
     std::atomic<int>      game_id{0};
     std::atomic<float>    ex{0}, ey{0}, ez{0};
+    std::atomic<float>    clearance_m{0.0f};
     std::atomic<DWORD>    last_touch_ms{0};
     std::atomic<int>      params_ready{0};
     MccRayVoiceParams     params{};
@@ -204,6 +208,7 @@ static HANDLE            g_worker_thread = nullptr;
 static CRITICAL_SECTION  g_load_cs;
 static int               g_pending_game = 0;
 static wchar_t           g_pending_map[MAX_PATH]{};
+static ULONGLONG         g_pending_ready_ms = 0;
 static std::atomic<int>  g_has_pending_map{0};
 static wchar_t           g_loaded_map[MAX_PATH]{};
 static int               g_loaded_game = 0;
@@ -257,6 +262,8 @@ static void load_ini_settings(const wchar_t *ini_path) {
     g_cfg.diffraction_strength  = clampf(rd_flt(L"DiffractionStrength", 0.85f), 0.0f, 1.5f);
     g_cfg.ceiling_refl_gain     = clampf(rd_flt(L"CeilingReflectionsGain", 1.35f), 0.0f, 2.5f);
     g_cfg.late_reverb_gain      = clampf(rd_flt(L"LateReverbGain", 1.0f), 0.0f, 2.5f);
+    g_cfg.env_clearance_m       = clampf(rd_flt(L"EnvClearanceM", 7.5f), 0.0f, 25.0f);
+    g_cfg.env_transition_m      = clampf(rd_flt(L"EnvTransitionM", 6.0f), 1.0f, 20.0f);
     g_cfg.hf_clarity            = clampf(rd_flt_sec(L"Mixing", L"HighFreqClarity", 1.15f), 0.50f, 1.50f);
     g_cfg.wall_lpf_hz           = clampf(rd_flt_sec(L"Mixing", L"WallLpfCutoffHz", 2000.0f), 700.0f, 4000.0f);
     g_cfg.reverb_tone           = clampf(rd_flt_sec(L"Mixing", L"ReverbDamping", 0.82f), 0.20f, 1.00f);
@@ -278,10 +285,10 @@ static bool poll_ini_hot_reload() {
         fad.ftLastWriteTime.dwHighDateTime != g_ini_mtime.dwHighDateTime) {
         g_ini_mtime = fad.ftLastWriteTime;
         load_ini_settings(g_ini_path);
-        logf("[HOT_RELOAD] enabled=%d occ=%.2f minG=%.2f trans=%.2f diff=%.2f ceil=%.2f rev=%.2f | mix: hf=%.2f lpf=%.0fHz tone=%.2f ovh=%.2f pres=%.2f",
+        logf("[HOT_RELOAD] enabled=%d occ=%.2f minG=%.2f trans=%.2f diff=%.2f ceil=%.2f rev=%.2f envClr=%.1fm+%.1fm | mix: hf=%.2f lpf=%.0fHz tone=%.2f ovh=%.2f pres=%.2f",
              g_cfg.enabled, g_cfg.occlusion_strength, g_cfg.occlusion_min_gain,
              g_cfg.transmission_strength, g_cfg.diffraction_strength,
-             g_cfg.ceiling_refl_gain, g_cfg.late_reverb_gain,
+             g_cfg.ceiling_refl_gain, g_cfg.late_reverb_gain, g_cfg.env_clearance_m, g_cfg.env_transition_m,
              g_cfg.hf_clarity, g_cfg.wall_lpf_hz, g_cfg.reverb_tone,
              g_cfg.overhead_reverb_mix, g_cfg.direct_presence);
         return true;
@@ -308,6 +315,37 @@ static float *g_rev_out_ptrs[4] = { g_rev_out_ch[0], g_rev_out_ch[1], g_rev_out_
 static float g_rev_lim_env = 0.0f;
 static float g_rev_in_hp_x1 = 0.0f, g_rev_in_hp_y1 = 0.0f; // 260 Hz HPF removes bass mud from room reverb!
 static float g_rev_tone_lp[4] = {};                         // 1-pole HF damping controlled by ReverbDamping
+
+// 4-channel cinema-grade Schroeder All-Pass Diffusers (2 cascaded prime-delay stages per overhead channel)
+// Decorrelates Steam Audio's parametric room tail across TFL/TFR/TBL/TBR for lush enveloping Atmos height!
+struct QuadAllPass {
+    static constexpr int MAX_D = 600;
+    float buf1[4][MAX_D]{};
+    float buf2[4][MAX_D]{};
+    int   idx1[4]{};
+    int   idx2[4]{};
+    static constexpr int D1[4] = { 149, 193, 251, 311 };
+    static constexpr int D2[4] = { 337, 401, 467, 541 };
+    inline float process(int ch, float x) {
+        constexpr float g1 = 0.56f, g2 = 0.50f;
+        int i1 = idx1[ch];
+        float d1 = buf1[ch][i1];
+        float v1 = x - g1 * d1;
+        buf1[ch][i1] = v1;
+        if (++i1 >= D1[ch]) i1 = 0;
+        idx1[ch] = i1;
+        float y1 = d1 + g1 * v1;
+
+        int i2 = idx2[ch];
+        float d2 = buf2[ch][i2];
+        float v2 = y1 - g2 * d2;
+        buf2[ch][i2] = v2;
+        if (++i2 >= D2[ch]) i2 = 0;
+        idx2[ch] = i2;
+        return d2 + g2 * v2;
+    }
+};
+static QuadAllPass g_rev_diff{};
 
 static void init_steam_reverb_bus() {
     if (g_rev_fx || !g_ctx) return;
@@ -414,12 +452,12 @@ static bool init_steam_audio_context() {
     sim_cfg.sceneType = g_scene_type;
     sim_cfg.reflectionType = IPL_REFLECTIONEFFECTTYPE_PARAMETRIC;
     sim_cfg.maxNumOcclusionSamples = 32;
-    sim_cfg.maxNumRays = 2048;
+    sim_cfg.maxNumRays = 1024;
     sim_cfg.numDiffuseSamples = 32;
-    sim_cfg.maxDuration = 2.0f;
+    sim_cfg.maxDuration = 1.5f;
     sim_cfg.maxOrder = 1; // 1st-order Ambisonics (W, Y, Z, X) -> gives exact vertical ceiling energy!
     sim_cfg.maxNumSources = MAX_VOICES + 6;
-    sim_cfg.numThreads = 2;
+    sim_cfg.numThreads = 1;
     sim_cfg.samplingRate = 48000;
     sim_cfg.frameSize = 512;
 
@@ -462,10 +500,26 @@ static void release_current_scene_locked() {
     }
 }
 
-static bool build_scene_from_mesh(const mcc_ray::AcousticMesh &mesh, const wchar_t *label) {
+static bool build_scene_from_mesh(mcc_ray::AcousticMesh &mesh, const wchar_t *label) {
     if (!g_ctx || !g_simulator || mesh.vertices.empty() || mesh.triangles.empty()) return false;
 
+    static_assert(sizeof(mcc_ray::Vec3f) == sizeof(IPLVector3), "Vec3f layout must match IPLVector3");
+    static_assert(sizeof(mcc_ray::Tri3i) == sizeof(IPLTriangle), "Tri3i layout must match IPLTriangle");
+
     DWORD t0 = GetTickCount();
+    const size_t n_verts = mesh.vertices.size();
+    const size_t n_tris = mesh.triangles.size();
+    const float bmin[3] = { mesh.bounds_min[0], mesh.bounds_min[1], mesh.bounds_min[2] };
+    const float bmax[3] = { mesh.bounds_max[0], mesh.bounds_max[1], mesh.bounds_max[2] };
+
+    // Release previous BVH BEFORE building the new one so two large Embree scenes NEVER coexist
+    // in MCC's process VA space (prevents Halo 4 port64 1GB virtual-page fragmentation!).
+    EnterCriticalSection(&g_sim_cs);
+    release_current_scene_locked();
+    iplSimulatorSetScene(g_simulator, nullptr);
+    iplSimulatorCommit(g_simulator);
+    LeaveCriticalSection(&g_sim_cs);
+
     IPLSceneSettings sc_cfg{};
     sc_cfg.type = g_scene_type;
     sc_cfg.embreeDevice = g_embree;
@@ -475,17 +529,6 @@ static bool build_scene_from_mesh(const mcc_ray::AcousticMesh &mesh, const wchar
     if (err != IPL_STATUS_SUCCESS || !new_scene) {
         logf("[ERR] iplSceneCreate failed: %d", (int)err);
         return false;
-    }
-
-    std::vector<IPLVector3> verts(mesh.vertices.size());
-    for (size_t i = 0; i < mesh.vertices.size(); ++i) {
-        verts[i] = { mesh.vertices[i].x, mesh.vertices[i].y, mesh.vertices[i].z };
-    }
-    std::vector<IPLTriangle> tris(mesh.triangles.size());
-    for (size_t i = 0; i < mesh.triangles.size(); ++i) {
-        tris[i].indices[0] = mesh.triangles[i].i0;
-        tris[i].indices[1] = mesh.triangles[i].i1;
-        tris[i].indices[2] = mesh.triangles[i].i2;
     }
 
     IPLMaterial mats[mcc_ray::MAT_COUNT]{};
@@ -501,16 +544,22 @@ static bool build_scene_from_mesh(const mcc_ray::AcousticMesh &mesh, const wchar
     }
 
     IPLStaticMeshSettings sm_cfg{};
-    sm_cfg.numVertices = (IPLint32)verts.size();
-    sm_cfg.numTriangles = (IPLint32)tris.size();
+    sm_cfg.numVertices = (IPLint32)n_verts;
+    sm_cfg.numTriangles = (IPLint32)n_tris;
     sm_cfg.numMaterials = mcc_ray::MAT_COUNT;
-    sm_cfg.vertices = verts.data();
-    sm_cfg.triangles = tris.data();
-    sm_cfg.materialIndices = const_cast<IPLint32 *>(mesh.material_indices.data());
+    sm_cfg.vertices = reinterpret_cast<IPLVector3 *>(mesh.vertices.data());
+    sm_cfg.triangles = reinterpret_cast<IPLTriangle *>(mesh.triangles.data());
+    sm_cfg.materialIndices = reinterpret_cast<IPLint32 *>(mesh.material_indices.data());
     sm_cfg.materials = mats;
 
     IPLStaticMesh new_mesh = nullptr;
     err = iplStaticMeshCreate(new_scene, &sm_cfg, &new_mesh);
+    // Free transient host-side mesh buffers immediately BEFORE iplSceneCommit builds Embree BVH!
+    {
+        std::vector<mcc_ray::Vec3f>().swap(mesh.vertices);
+        std::vector<mcc_ray::Tri3i>().swap(mesh.triangles);
+        std::vector<int32_t>().swap(mesh.material_indices);
+    }
     if (err != IPL_STATUS_SUCCESS || !new_mesh) {
         logf("[ERR] iplStaticMeshCreate failed: %d", (int)err);
         iplSceneRelease(&new_scene);
@@ -537,9 +586,9 @@ static bool build_scene_from_mesh(const mcc_ray::AcousticMesh &mesh, const wchar
     logf("[SCENE] Built %s BVH for %ls: verts=%zu tris=%zu bounds=(%.1f,%.1f,%.1f)..(%.1f,%.1f,%.1f) in %u ms",
          (g_scene_type == IPL_SCENETYPE_EMBREE) ? "Intel Embree" : "SteamAudio",
          label ? label : L"?",
-         mesh.vertices.size(), mesh.triangles.size(),
-         mesh.bounds_min[0], mesh.bounds_min[1], mesh.bounds_min[2],
-         mesh.bounds_max[0], mesh.bounds_max[1], mesh.bounds_max[2],
+         n_verts, n_tris,
+         bmin[0], bmin[1], bmin[2],
+         bmax[0], bmax[1], bmax[2],
          (unsigned)dt);
     return true;
 }
@@ -637,15 +686,20 @@ static DWORD WINAPI worker_proc(LPVOID) {
             poll_ini_hot_reload();
         }
 
-        // Handle any pending map load first
-        if (g_has_pending_map.exchange(0, std::memory_order_acq_rel)) {
+        // Handle any pending map load (respecting deferred ready timestamp for large Halo 4 maps!)
+        if (g_has_pending_map.load(std::memory_order_acquire)) {
             int pg = 0;
             wchar_t pm[MAX_PATH]{};
+            bool ready_now = false;
             EnterCriticalSection(&g_load_cs);
-            pg = g_pending_game;
-            wcsncpy_s(pm, g_pending_map, _TRUNCATE);
+            if (g_has_pending_map.load(std::memory_order_relaxed) && loop_now >= g_pending_ready_ms) {
+                g_has_pending_map.store(0, std::memory_order_release);
+                pg = g_pending_game;
+                wcsncpy_s(pm, g_pending_map, _TRUNCATE);
+                ready_now = true;
+            }
             LeaveCriticalSection(&g_load_cs);
-            if (pm[0] && _wcsicmp(pm, g_loaded_map) != 0) {
+            if (ready_now && pm[0] && _wcsicmp(pm, g_loaded_map) != 0) {
                 if (load_or_extract_map(pg, pm)) {
                     wcsncpy_s(g_loaded_map, pm, _TRUNCATE);
                     g_loaded_game = pg;
@@ -715,10 +769,32 @@ static DWORD WINAPI worker_proc(LPVOID) {
                     }
                     int vg = vs.game_id.load(std::memory_order_relaxed);
                     IPLVector3 epos = to_steam_pos(vg, vs.ex.load(), vs.ey.load(), vs.ez.load());
+                    float clr = vs.clearance_m.load(std::memory_order_relaxed);
+                    if (clr < 0.0f) clr = g_cfg.env_clearance_m;
 
-                    // Lift emitter raycast origin +0.35m upward so emitters sitting on/slightly-inside
-                    // terrain or floor meshes (Halo 4 ambient rocks, Halo 2 vents) never self-occlude!
-                    IPLVector3 epos_ray = { epos.x, epos.y + 0.35f, epos.z };
+                    IPLVector3 epos_ray;
+                    if (clr > 0.0f) {
+                        // Emitter-side ray clearance (t_near = clr): advance the ray origin clr meters
+                        // toward the listener so geometry housing the emitter (rocks, pillars, towers,
+                        // walls within clr meters of the emitter) CANNOT occlude it, while any geometry
+                        // PAST clr meters between the emitter and listener DOES occlude it!
+                        float tlx = lpos.x - epos.x, tly = lpos.y - epos.y, tlz = lpos.z - epos.z;
+                        float d_m = sqrtf(tlx*tlx + tly*tly + tlz*tlz);
+                        if (d_m > clr + 0.50f) {
+                            float inv_d = 1.0f / d_m;
+                            epos_ray = {
+                                epos.x + tlx * inv_d * clr,
+                                epos.y + tly * inv_d * clr + 0.45f,
+                                epos.z + tlz * inv_d * clr
+                            };
+                        } else {
+                            epos_ray = { lpos.x, lpos.y + 0.25f, lpos.z };
+                        }
+                    } else {
+                        // Normal voice: lift +0.35m upward so floor/terrain emitters don't self-occlude
+                        // while preserving crisp cover occlusion behind thin walls & crates.
+                        epos_ray = { epos.x, epos.y + 0.35f, epos.z };
+                    }
 
                     IPLSimulationInputs in{};
                     in.flags = (IPLSimulationFlags)(IPL_SIMULATIONFLAGS_DIRECT | IPL_SIMULATIONFLAGS_REFLECTIONS);
@@ -732,7 +808,9 @@ static DWORD WINAPI worker_proc(LPVOID) {
                     in.source.up     = { 0, 1, 0 };
                     in.source.right  = { 1, 0, 0 };
                     in.occlusionType = (g_cfg.occlusion_samples > 1) ? IPL_OCCLUSIONTYPE_VOLUMETRIC : IPL_OCCLUSIONTYPE_RAYCAST;
-                    in.occlusionRadius = 0.75f;
+                    // Wide 1.25m volumetric penumbra for environmental scenery so wall edges transition smoothly
+                    // instead of snapping abruptly; 0.75m for normal combat voices.
+                    in.occlusionRadius = (clr > 0.0f) ? 1.25f : 0.75f;
                     in.numOcclusionSamples = g_cfg.occlusion_samples;
                     in.numTransmissionRays = 2;
                     in.reverbScale[0] = in.reverbScale[1] = in.reverbScale[2] = 1.0f;
@@ -746,6 +824,7 @@ static DWORD WINAPI worker_proc(LPVOID) {
                     vs.ema_init = false;
                     vs.ema_occ = 1.0f;
                     vs.ema_ceil = 0.0f;
+                    vs.clearance_m.store(0.0f, std::memory_order_relaxed);
                     vs.params_ready.store(0, std::memory_order_release);
                     if (k != 0) vs.key.store(0, std::memory_order_release);
                     topology_changed = true;
@@ -774,14 +853,15 @@ static DWORD WINAPI worker_proc(LPVOID) {
                     pin.numOcclusionSamples = n_samp;
                     iplSourceSetInputs(src, IPL_SIMULATIONFLAGS_DIRECT, &pin);
                 };
-                // Vertical probes stop at +12m so invisible 20-30m outdoor skybox barriers NEVER cause false indoor!
+                // Vertical probes stop at +16m: catches 8-15m Halo hangars/Cairo Station bays while staying
+                // safely below invisible 28-40m outdoor skybox collision domes!
                 set_probe(g_ceil_low_probe, lpos.x, lpos.y + 4.5f,  lpos.z, 1.8f, 6);
-                set_probe(g_ceil_mid_probe, lpos.x, lpos.y + 12.0f, lpos.z, 3.5f, 8);
-                // 4 horizontal wall probes (+/-12m X/Z) detect true enclosed rooms & caves vs. open courtyards!
-                set_probe(g_wall_probes[0], lpos.x + 12.0f, lpos.y + 0.8f, lpos.z, 1.5f, 4);
-                set_probe(g_wall_probes[1], lpos.x - 12.0f, lpos.y + 0.8f, lpos.z, 1.5f, 4);
-                set_probe(g_wall_probes[2], lpos.x, lpos.y + 0.8f, lpos.z + 12.0f, 1.5f, 4);
-                set_probe(g_wall_probes[3], lpos.x, lpos.y + 0.8f, lpos.z - 12.0f, 1.5f, 4);
+                set_probe(g_ceil_mid_probe, lpos.x, lpos.y + 16.0f, lpos.z, 4.0f, 8);
+                // 4 horizontal wall probes (+/-16m X/Z) detect enclosed rooms/hangars vs open canyons!
+                set_probe(g_wall_probes[0], lpos.x + 16.0f, lpos.y + 0.8f, lpos.z, 1.8f, 4);
+                set_probe(g_wall_probes[1], lpos.x - 16.0f, lpos.y + 0.8f, lpos.z, 1.8f, 4);
+                set_probe(g_wall_probes[2], lpos.x, lpos.y + 0.8f, lpos.z + 16.0f, 1.8f, 4);
+                set_probe(g_wall_probes[3], lpos.x, lpos.y + 0.8f, lpos.z - 16.0f, 1.8f, 4);
             }
 
             if (topology_changed) {
@@ -826,7 +906,9 @@ static DWORD WINAPI worker_proc(LPVOID) {
                     float wall_enc = w_sum * 0.25f; // 0 = open outdoors, 1 = enclosed on all 4 sides
                     float cl_hit = 1.0f - g_ema_ceil_low;
                     float cm_hit = 1.0f - g_ema_ceil_mid;
-                    float raw_indoor = clampf(cl_hit * 0.50f + cm_hit * 0.25f + wall_enc * 0.45f, 0.0f, 1.0f);
+                    // Any roof hit (<16m) OR strong 4-wall enclosure counts cleanly as indoors (handles tall Halo hangars!)
+                    float roof_hit = fmaxf(cl_hit, cm_hit * 0.85f);
+                    float raw_indoor = clampf(roof_hit * 0.62f + wall_enc * 0.52f, 0.0f, 1.0f);
                     g_ema_indoor += (raw_indoor - g_ema_indoor) * 0.25f;
                 }
                 float indoor_factor = g_ema_indoor;
@@ -854,13 +936,31 @@ static DWORD WINAPI worker_proc(LPVOID) {
 
                     MccRayVoiceParams p{};
                     p.valid = 1;
-                    float raw_occ = (dist_m < 2.2f) ? 1.0f : clampf(out.direct.occlusion, 0.0f, 1.0f);
-                    // Crisp yet smooth temporal EMA hysteresis (zero zippering, responsive behind pillars/doors)
+                    float clr = vs.clearance_m.load(std::memory_order_relaxed);
+                    if (clr < 0.0f) clr = g_cfg.env_clearance_m;
+                    float embree_occ = clampf(out.direct.occlusion, 0.0f, 1.0f);
+                    float raw_occ;
+                    if (clr > 0.0f) {
+                        // Smooth cubic spatial ramp past clr over env_transition_m (default 7.5m..13.5m):
+                        // zero sudden cutoff when walking away from rocks/towers/machines!
+                        if (dist_m <= clr) {
+                            raw_occ = 1.0f;
+                        } else {
+                            float t = clampf((dist_m - clr) / fmaxf(1.0f, g_cfg.env_transition_m), 0.0f, 1.0f);
+                            float s = t * t * (3.0f - 2.0f * t);
+                            raw_occ = 1.0f - s * (1.0f - embree_occ);
+                        }
+                    } else {
+                        raw_occ = (dist_m < 2.2f) ? 1.0f : embree_occ;
+                    }
+                    // Smooth temporal EMA: silky ~300ms glide for environmental scenery (0.10),
+                    // crisp responsive ~80ms for combat/NPCs (0.38).
+                    float ema_alpha = (clr > 0.0f) ? 0.10f : 0.38f;
                     if (!vs.ema_init) {
                         vs.ema_occ = raw_occ;
                         vs.ema_init = true;
                     } else {
-                        vs.ema_occ += (raw_occ - vs.ema_occ) * 0.38f;
+                        vs.ema_occ += (raw_occ - vs.ema_occ) * ema_alpha;
                     }
                     float occ = vs.ema_occ;
                     p.occlusion = occ;
@@ -899,7 +999,7 @@ static DWORD WINAPI worker_proc(LPVOID) {
                     float air_lo = clampf(out.direct.airAbsorption[0], 0.94f, 1.0f);
                     float air_mi = clampf(out.direct.airAbsorption[1], 0.90f, 1.0f);
                     float air_hi = clampf(out.direct.airAbsorption[2], 0.86f, 1.0f);
-                    float occ_amt = clampf((1.0f - occ_eff) * g_cfg.occlusion_strength, 0.0f, 1.0f);
+                    float occ_amt = clampf((1.0f - occ_eff) * g_cfg.occlusion_strength, 0.0f, (clr > 0.0f) ? 0.78f : 1.0f);
                     float tr_lo = (1.0f - occ_amt * (1.0f - p.transmission[0] * g_cfg.transmission_strength)) * air_lo;
                     float tr_mi = (1.0f - occ_amt * (1.0f - p.transmission[1] * g_cfg.transmission_strength) + diffract * 0.40f) * air_mi;
                     float tr_hi = (1.0f - occ_amt * (1.0f - p.transmission[2] * g_cfg.transmission_strength) + diffract * 0.25f) * air_hi;
@@ -957,13 +1057,17 @@ static DWORD WINAPI worker_proc(LPVOID) {
                     last_ceil = sum_ceil / (float)cnt_out;
                     last_rt = sum_rt / (float)cnt_out;
                     last_rev = sum_rev / (float)cnt_out;
-                    // Feed live Embree room RT60 & indoor wetness into the shared Steam Audio Ambisonic reverb bus
-                    float base_rt = clampf(last_rt, 0.20f, 2.60f);
-                    g_room_rt60[0].store(clampf(base_rt * 1.15f, 0.22f, 2.80f), std::memory_order_relaxed);
+                    // Feed live Embree room RT60 & indoor wetness into the shared Steam Audio Parametric Room Reverb Bus!
+                    // Combine probe enclosure + Embree's live 512-ray multi-bounce RT60 so tall indoor bays (Cairo Station,
+                    // Forerunner halls) get lush enveloping ceiling reverb while open-sky exteriors stay clean & dry!
+                    float base_rt = clampf(last_rt, 0.22f, 2.60f);
+                    g_room_rt60[0].store(clampf(base_rt * 1.15f, 0.25f, 2.80f), std::memory_order_relaxed);
                     g_room_rt60[1].store(base_rt, std::memory_order_relaxed);
-                    g_room_rt60[2].store(clampf(base_rt * 0.72f, 0.14f, 2.20f), std::memory_order_relaxed);
-                    float ind_w = clampf((indoor_factor - 0.12f) / 0.60f, 0.0f, 1.0f);
-                    g_room_wet.store(clampf(ind_w * g_cfg.late_reverb_gain * g_cfg.overhead_reverb_mix * 0.72f, 0.0f, 1.15f), std::memory_order_relaxed);
+                    g_room_rt60[2].store(clampf(base_rt * 0.72f, 0.16f, 2.20f), std::memory_order_relaxed);
+                    float rt_indoor = clampf((last_rt - 0.14f) / 0.45f, 0.0f, 1.0f);
+                    float eff_ind = fmaxf(indoor_factor, rt_indoor * 0.80f);
+                    float ind_w = clampf((eff_ind - 0.10f) / 0.55f, 0.0f, 1.0f);
+                    g_room_wet.store(clampf(ind_w * g_cfg.late_reverb_gain * g_cfg.overhead_reverb_mix * 0.85f, 0.0f, 1.25f), std::memory_order_relaxed);
                 } else {
                     g_room_wet.store(0.0f, std::memory_order_relaxed);
                 }
@@ -1108,6 +1212,8 @@ static void on_map_file_opened(const wchar_t *fn, ACCESS_MASK acc, ULONG opts) {
         if (!rapid_same_game && _wcsicmp(resolved, g_pending_map) != 0 && _wcsicmp(resolved, g_loaded_map) != 0) {
             g_pending_game = gid;
             wcsncpy_s(g_pending_map, resolved, _TRUNCATE);
+            // Defer Halo 4's 1.6M-tri BVH build by 2.5s so it never competes with Halo 4's 1GB .map partition loader!
+            g_pending_ready_ms = now64 + ((gid == MCC_GAME_HALO4) ? 2500ULL : 0ULL);
             g_has_pending_map.store(1, std::memory_order_release);
             logf("[AUTO_MAP] Detected %s map open: %ls (acc=0x%lx opts=0x%lx)",
                  game_short_name(gid), resolved, (unsigned long)acc, (unsigned long)opts);
@@ -1299,10 +1405,11 @@ MCC_RAY_API void __cdecl mcc_ray_set_listener(
     g_lis_valid.store(1, std::memory_order_release);
 }
 
-MCC_RAY_API int __cdecl mcc_ray_update_voice(
+MCC_RAY_API int __cdecl mcc_ray_update_voice_ex(
     uint64_t voice_key,
     int game_id,
     float ex, float ey, float ez,
+    float clearance_m,
     MccRayVoiceParams *out_params)
 {
     if (!voice_key || !g_scene_ready.load(std::memory_order_acquire)) {
@@ -1332,6 +1439,7 @@ MCC_RAY_API int __cdecl mcc_ray_update_voice(
     vs.ex.store(ex, std::memory_order_relaxed);
     vs.ey.store(ey, std::memory_order_relaxed);
     vs.ez.store(ez, std::memory_order_relaxed);
+    vs.clearance_m.store(clearance_m, std::memory_order_relaxed);
     vs.last_touch_ms.store(now, std::memory_order_relaxed);
 
     if (out_params) {
@@ -1344,6 +1452,15 @@ MCC_RAY_API int __cdecl mcc_ray_update_voice(
         out_params->occlusion = 1.0f;
     }
     return 0;
+}
+
+MCC_RAY_API int __cdecl mcc_ray_update_voice(
+    uint64_t voice_key,
+    int game_id,
+    float ex, float ey, float ez,
+    MccRayVoiceParams *out_params)
+{
+    return mcc_ray_update_voice_ex(voice_key, game_id, ex, ey, ez, 0.0f, out_params);
 }
 
 MCC_RAY_API void __cdecl mcc_ray_remove_voice(uint64_t voice_key) {
@@ -1407,7 +1524,7 @@ MCC_RAY_API int __cdecl mcc_ray_reverb_pull_quad(float *tfl, float *tfr, float *
                 int idx = (g_rev_rd + i) & REV_RING_MASK;
                 float s = g_rev_ring[idx];
                 g_rev_ring[idx] = 0.0f;
-                if (s > 1.5f || s < -1.5f) s = 1.5f * tanhf(s / 1.5f);
+                s = mcc_soft_clip(s, 1.25f, 1.65f);
                 // 260 Hz high-pass filter removes muddy low-end boom from the room reverb bus!
                 float hp = 0.966f * (g_rev_in_hp_y1 + s - g_rev_in_hp_x1);
                 g_rev_in_hp_x1 = s;
@@ -1425,6 +1542,11 @@ MCC_RAY_API int __cdecl mcc_ray_reverb_pull_quad(float *tfl, float *tfr, float *
             rp.reverbTimes[0] = g_room_rt60[0].load(std::memory_order_relaxed);
             rp.reverbTimes[1] = g_room_rt60[1].load(std::memory_order_relaxed);
             rp.reverbTimes[2] = g_room_rt60[2].load(std::memory_order_relaxed);
+            // CRITICAL: Steam Audio parametric reverb multiplies by eq[0..2]; leaving them 0 silences output!
+            rp.eq[0] = 1.0f;
+            rp.eq[1] = 1.0f;
+            rp.eq[2] = 1.0f;
+            rp.delay = 0;
             rp.numChannels = 4;
             rp.irSize = 48000;
             IPLAudioBuffer in_ab{ 1, REV_FRAME, g_rev_in_ptrs };
@@ -1433,15 +1555,13 @@ MCC_RAY_API int __cdecl mcc_ray_reverb_pull_quad(float *tfl, float *tfr, float *
             float tone_fc = 2200.0f + g_cfg.reverb_tone * g_cfg.reverb_tone * 14000.0f;
             float a_tone = 1.0f - expf(-6.2831853f * tone_fc / 48000.0f);
             for (int i = 0; i < blk; ++i) {
-                // Decode 1st-order Ambisonics (ACN/SN3D: W, Y, Z, X) into 4 enveloping overhead speakers
-                float W = g_rev_out_ch[0][i];
-                float Y = g_rev_out_ch[1][i];
-                float Z = g_rev_out_ch[2][i];
-                float X = g_rev_out_ch[3][i];
-                float c0 = (0.55f * W + 0.35f * Y + 0.28f * Z - 0.28f * X) * wet;
-                float c1 = (0.55f * W + 0.35f * Y + 0.28f * Z + 0.28f * X) * wet;
-                float c2 = (0.55f * W + 0.35f * Y - 0.28f * Z - 0.28f * X) * wet;
-                float c3 = (0.55f * W + 0.35f * Y - 0.28f * Z + 0.28f * X) * wet;
+                // Steam Audio parametric outputs mono W in channel 0; diffuse via 4 mutually-decorrelated
+                // 2-stage prime-delay Schroeder All-Pass Diffusers into true cinema-wide 4ch Atmos overhead!
+                float mono_rev = g_rev_out_ch[0][i] * wet * 1.45f;
+                float c0 = g_rev_diff.process(0, mono_rev);
+                float c1 = g_rev_diff.process(1, -mono_rev);
+                float c2 = g_rev_diff.process(2, mono_rev);
+                float c3 = g_rev_diff.process(3, -mono_rev);
                 g_rev_tone_lp[0] += a_tone * (c0 - g_rev_tone_lp[0]); c0 = g_rev_tone_lp[0];
                 g_rev_tone_lp[1] += a_tone * (c1 - g_rev_tone_lp[1]); c1 = g_rev_tone_lp[1];
                 g_rev_tone_lp[2] += a_tone * (c2 - g_rev_tone_lp[2]); c2 = g_rev_tone_lp[2];

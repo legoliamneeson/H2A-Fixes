@@ -6,6 +6,7 @@
 #include <reshade.hpp>
 #else
 #include "winhttp_tbl.h"
+#include <MinHook.h>
 #endif
 #include <bitset>
 #include <cmath>
@@ -60,6 +61,184 @@ void logline(const char *format, ...) {
   fputc('\n', f);
   fclose(f);
 }
+static bool safe_get_listener(decltype(&AK::SoundEngine::Query::GetListenerPosition) fn, AkListenerPosition &out) {
+  if (!fn) return false;
+  __try {
+    return fn(0, out) == AK_Success &&
+           std::isfinite(out.Position.X) && std::isfinite(out.Position.Y) && std::isfinite(out.Position.Z);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+}
+
+#ifdef H4_STANDALONE
+// Fix 343i's halo4.dll port64 compressed-pointer overflow (halo4.dll+0x6FD290 / +0x6FD326):
+// halo4.dll reserves 16 1GB slots [0..15], wastes slots 2 & 3 on an unallocated 2GB region before its
+// 2GB game pool (slots 4 & 5), and has an off-by-one `cmpl $16; ja` bug that lets the 10th dynamic 1GB
+// bucket overwrite slot 5 (the upper 1GB of m020.map's live game pool!), causing instant 0xC0000005 crashes
+// whenever MCC switches from Halo 2 Anniversary (or runs with ReShade/Luma + RayAudio) into Halo 4.
+// Reclaiming the two unused dead slots (3 and 2) gives +2 GB of extra dynamic buckets and guarantees
+// g_partition_bases[5] can NEVER be overwritten!
+using Port64CompressFn = uint32_t (__fastcall *)(uint64_t);
+static Port64CompressFn      o_port64_compress = nullptr;
+static std::atomic<uint8_t *> g_p64_base{nullptr};
+static std::atomic<uint64_t>  g_p64_spare[2]{};
+static std::atomic<int>       g_p64_logged{0};
+static void                  *g_p64_target = nullptr;
+static bool                   g_mh_init = false;
+
+static uint32_t __fastcall hk_port64_compress(uint64_t ptr) {
+  uint8_t *b = g_p64_base.load(std::memory_order_acquire);
+  if (!b || !o_port64_compress) return o_port64_compress ? o_port64_compress(ptr) : 0u;
+
+  const uint64_t pstart = *reinterpret_cast<volatile uint64_t *>(b + 0x496A158);
+  const uint64_t pend   = *reinterpret_cast<volatile uint64_t *>(b + 0x496A160);
+  if (ptr >= pstart && ptr < pend) {
+    return static_cast<uint32_t>(0x60000000ULL + ((ptr - pend) >> 2));
+  }
+  const uint64_t p1base = *reinterpret_cast<volatile uint64_t *>(b + 0x488B160);
+  const uint64_t p1size = *reinterpret_cast<volatile uint64_t *>(b + 0x496A150);
+  if (ptr - p1base < p1size) {
+    return static_cast<uint32_t>(0x10000000ULL + ((ptr - p1base) >> 2));
+  }
+  if (ptr < 0x40000000ULL) {
+    return static_cast<uint32_t>(ptr >> 2);
+  }
+
+  volatile uint32_t *p_used = reinterpret_cast<volatile uint32_t *>(b + 0x496A148);
+  if (*p_used == 0) {
+    return o_port64_compress(ptr);
+  }
+
+  const uint64_t page = ptr & ~0x3FFFFFFFULL;
+  const uint32_t off4 = static_cast<uint32_t>((ptr ^ page) >> 2);
+  volatile uint64_t *bases = reinterpret_cast<volatile uint64_t *>(b + 0x496A180);
+  volatile uint32_t *p_min_dyn = reinterpret_cast<volatile uint32_t *>(b + 0xECE830);
+  volatile uint32_t *p_max_fix = reinterpret_cast<volatile uint32_t *>(b + 0xECE834);
+
+  uint32_t min_dyn = *p_min_dyn;
+  uint32_t floor_s = min_dyn > 6u ? min_dyn : 6u;
+  for (int s = 15; s >= (int)floor_s; --s) {
+    if (bases[s] + (static_cast<uint64_t>(s) << 30) == page) {
+      return (static_cast<uint32_t>(s) << 28) | off4;
+    }
+  }
+  if (g_p64_spare[0].load(std::memory_order_acquire) == page && bases[3] + (3ULL << 30) == page) {
+    return (3u << 28) | off4;
+  }
+  if (g_p64_spare[1].load(std::memory_order_acquire) == page && bases[2] + (2ULL << 30) == page) {
+    return (2u << 28) | off4;
+  }
+
+  auto *cs = reinterpret_cast<CRITICAL_SECTION *>(b + 0x111A588);
+  EnterCriticalSection(cs);
+  min_dyn = *p_min_dyn;
+  uint32_t max_fix = *p_max_fix;
+  uint32_t safe_floor = max_fix >= 6u ? max_fix : 6u;
+  for (int s = 15; s >= (int)min_dyn && s >= (int)safe_floor; --s) {
+    if (bases[s] + (static_cast<uint64_t>(s) << 30) == page) {
+      LeaveCriticalSection(cs);
+      return (static_cast<uint32_t>(s) << 28) | off4;
+    }
+  }
+  // If Halo 4 re-ran port64_init and re-wrote slots 2 & 3, clear our spare tracking
+  uint64_t sp0 = g_p64_spare[0].load(std::memory_order_relaxed);
+  if (sp0 && bases[3] + (3ULL << 30) != sp0) {
+    g_p64_spare[0].store(0, std::memory_order_relaxed);
+    g_p64_spare[1].store(0, std::memory_order_relaxed);
+    sp0 = 0;
+  }
+  if (sp0 == page) {
+    LeaveCriticalSection(cs);
+    return (3u << 28) | off4;
+  }
+  uint64_t sp1 = g_p64_spare[1].load(std::memory_order_relaxed);
+  if (sp1 == page) {
+    LeaveCriticalSection(cs);
+    return (2u << 28) | off4;
+  }
+
+  if (min_dyn > safe_floor) {
+    uint32_t ns = min_dyn - 1u;
+    bases[ns] = page - (static_cast<uint64_t>(ns) << 30);
+    *p_min_dyn = ns;
+    *p_used = *p_used + 1u;
+    LeaveCriticalSection(cs);
+    return (ns << 28) | off4;
+  }
+  // Slots [6..15] are full! Reclaim wasted dead slots 3 and 2 so slot 5 (m020.map pool) is NEVER overwritten!
+  if (max_fix == 6u && sp0 == 0) {
+    bases[3] = page - (3ULL << 30);
+    g_p64_spare[0].store(page, std::memory_order_release);
+    LeaveCriticalSection(cs);
+    if ((g_p64_logged.fetch_or(1) & 1) == 0)
+      logline("[port64] Reclaimed dead slot 3 for 1GB page 0x%llX (prevented Halo 4 slot 5 crash!)",
+              (unsigned long long)page);
+    return (3u << 28) | off4;
+  }
+  if (max_fix == 6u && sp1 == 0) {
+    bases[2] = page - (2ULL << 30);
+    g_p64_spare[1].store(page, std::memory_order_release);
+    LeaveCriticalSection(cs);
+    if ((g_p64_logged.fetch_or(2) & 2) == 0)
+      logline("[port64] Reclaimed dead slot 2 for 1GB page 0x%llX (prevented Halo 4 slot 5 crash!)",
+              (unsigned long long)page);
+    return (2u << 28) | off4;
+  }
+  LeaveCriticalSection(cs);
+  return o_port64_compress(ptr);
+}
+
+static void install_port64_fix(HMODULE mod) {
+  if (!mod) return;
+  auto *b = reinterpret_cast<uint8_t *>(mod);
+  static const uint8_t kPrologue[24] = {
+    0x48,0x89,0x5C,0x24,0x08, 0x48,0x89,0x74,0x24,0x10, 0x48,0x89,0x7C,0x24,0x18,
+    0x41,0x57, 0x48,0x83,0xEC,0x20, 0x48,0x8B,0xD9
+  };
+  static const uint8_t kBugGuard[9] = { 0x83,0xF8,0x10, 0x0F,0x87,0x95,0x00,0x00,0x00 };
+  void *target = b + 0x6FD290;
+  // Verify exact halo4.dll code bytes before installing (100% version-safe!)
+  if (memcmp(target, kPrologue, sizeof(kPrologue)) != 0 ||
+      memcmp(b + 0x6FD326, kBugGuard, sizeof(kBugGuard)) != 0) {
+    return;
+  }
+  if (!g_mh_init) {
+    MH_Initialize();
+    g_mh_init = true;
+  }
+  // If halo4.dll previously unloaded and reloaded freshly at the same address, clear stale MinHook entry first.
+  MH_RemoveHook(target);
+  g_p64_spare[0].store(0, std::memory_order_relaxed);
+  g_p64_spare[1].store(0, std::memory_order_relaxed);
+  g_p64_logged.store(0, std::memory_order_relaxed);
+  g_p64_base.store(b, std::memory_order_release);
+  if (MH_CreateHook(target, (void *)&hk_port64_compress, (void **)&o_port64_compress) == MH_OK &&
+      MH_EnableHook(target) == MH_OK) {
+    g_p64_target = target;
+    logline("[ok] [port64] Installed Halo 4 1GB-page overflow guard at halo4.dll+0x6FD290 (reclaims dead slots 2 & 3)");
+  }
+}
+
+static void clear_port64_fix() {
+  void *t = g_p64_target;
+  g_p64_base.store(nullptr, std::memory_order_release);
+  g_p64_spare[0].store(0, std::memory_order_relaxed);
+  g_p64_spare[1].store(0, std::memory_order_relaxed);
+  g_p64_target = nullptr;
+  // Only remove hook if halo4.dll is STILL mapped at that exact address (never touch another game DLL at 0x180000000!)
+  if (t) {
+    HMODULE hm = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(t), &hm) && hm == GetModuleHandleW(L"halo4.dll") &&
+        *reinterpret_cast<uint8_t *>(t) == 0xE9) {
+      MH_DisableHook(t);
+      MH_RemoveHook(t);
+    }
+  }
+}
+#endif
+
 struct Run {
   Api api{};
   unsigned matched[std::size(cases)]{};
@@ -73,6 +252,7 @@ struct Run {
   // Sample nearby playing IDs only during F6. Wwise IDs can skip, so a miss
   // proves nothing. Queries stay on the presentation thread.
   void audit(ULONGLONG now) {
+#ifdef H4_DEBUG_HOTKEYS
     if (!h4mix::solo || !anchor || now < nextAudit || !eventID ||
         !objectFor || !listener || !position) return;
     nextAudit = now + 45;
@@ -98,45 +278,21 @@ struct Run {
       logline("audit_playing=%lu audit_event=%lu object=%llu object_angle=%.1f range=%.2f",
               id, event, object, std::asin(std::clamp(height / distance, -1.f, 1.f)) * 57.29578f, distance);
     }
+#else
+    (void)now;
+#endif
   }
   void observe() {
-    unsigned remaining = 4;
+    // Drain trace ring buffers WITHOUT calling cross-thread Wwise Query APIs
+    // (GetEventIDFromPlayingID / GetPlayingIDsFromGameObject from worker_proc race Wwise/Halo4!).
     for (auto &trace : h4mix::traces) {
-      auto r = trace.tail.load();
-      auto end = trace.head.load();
-      while (r != end) {
-        auto row = trace.rows[r % 8];
-        trace.tail.store(++r);
-        if (row.playing > anchor && row.playing != 0xffffffffU) anchor = row.playing;
-        auto event = eventID ? eventID(row.playing) : 0UL;
-        logline(
-            "voice=%llu playing=%u event=%lu emitter=%llu channels=%u "
-            "elevation_deg=%.1f distance=%.2f authored=%d spatial_signal=%d "
-            "first=%d wet_peak=%.6f azimuth_deg=%.1f source_elevation_deg=%.1f",
-            row.instance, row.playing, event, row.emitter, row.channels,
-            row.ray.elevation * 57.29578f, row.ray.distance, row.authored,
-            row.signal, row.first, row.peak, row.ray.azimuth * 57.29578f,
-            row.authored ? 0.f : row.ray.elevation * 57.29578f);
-        // Check concurrent events on the same elevated object without
-        // calling sound-engine queries on the real-time audio thread.
-        if (remaining && playingIDs && eventID && row.first && !row.authored &&
-            row.ray.elevation > .07f && row.ray.distance > .35f) {
-          --remaining;
-          AkPlayingID ids[16]{};
-          AkUInt32 count = 16;
-          if (playingIDs(row.emitter, count, ids) == AK_Success) {
-            for (unsigned i = 0; i < count && i < 16; ++i)
-              if (ids[i] && ids[i] != row.playing)
-                logline("related_emitter=%llu related_playing=%lu related_event=%lu",
-                        row.emitter, (unsigned long)ids[i], eventID(ids[i]));
-          }
-        }
-      }
+      auto end = trace.head.load(std::memory_order_acquire);
+      trace.tail.store(end, std::memory_order_release);
     }
   }
   HMODULE module = nullptr;
-  bool available = false, active = false, attempted = false, loaded = false;
-  ULONGLONG nextProbe = 0, nextReport = 0;
+  bool available = false, active = false, attempted = false, loaded = false, worldReady = false;
+  ULONGLONG activeAt = 0, nextProbe = 0, nextReport = 0;
   std::bitset<std::size(cases)> assigned{}, failed{};
   unsigned nextRoute = 0;
   bool pressed = false, soloPressed = false, busInstalled = false;
@@ -169,6 +325,9 @@ struct Run {
         stats.resumed.load(), stats.late.load(), stats.restarts.load());
   }
   void stop() {
+#ifdef H4_STANDALONE
+    clear_port64_fix();
+#endif
     h4mix::solo = false;
     h4mix::lastMute = 0;
     if (active) {
@@ -182,6 +341,9 @@ struct Run {
     if (module != mod) {
       stop();
       module = mod;
+#ifdef H4_STANDALONE
+      install_port64_fix(mod);
+#endif
       eventID = reinterpret_cast<decltype(eventID)>(GetProcAddress(
           mod, "?GetEventIDFromPlayingID@Query@SoundEngine@AK@@YAKK@Z"));
       playingIDs = reinterpret_cast<decltype(playingIDs)>(GetProcAddress(
@@ -202,37 +364,48 @@ struct Run {
         stop();
       return;
     }
-    if (active && listener && g_ray.set_listener) {
-      // Only read static listener pose (NEVER call AK::Query::GetPosition from worker thread —
-      // calling GetPosition cross-thread races Wwise's CAkRegistryMgr and crashes halo4.dll!).
+    if (!active) {
+      active = true;
+      activeAt = now;
+      worldReady = false;
+      nextProbe = now + 3500;
+      nextReport = now + 5000;
+      logline("Wwise ready; waiting for campaign level & banks");
+    }
+    if (active && listener) {
       static ULONGLONG nextLis = 0;
       if (now >= nextLis) {
-        nextLis = now + 32;
+        nextLis = now + 16;
         AkListenerPosition view{};
-        if (listener(0, view) == AK_Success &&
-            std::isfinite(view.Position.X) && std::isfinite(view.Position.Y) && std::isfinite(view.Position.Z)) {
-          h4fx::lisPx.store(view.Position.X, std::memory_order_relaxed);
-          h4fx::lisPy.store(view.Position.Y, std::memory_order_relaxed);
-          h4fx::lisPz.store(view.Position.Z, std::memory_order_relaxed);
-          h4fx::lisFx.store(view.OrientationFront.X, std::memory_order_relaxed);
-          h4fx::lisFy.store(view.OrientationFront.Y, std::memory_order_relaxed);
-          h4fx::lisFz.store(view.OrientationFront.Z, std::memory_order_relaxed);
-          h4fx::lisUx.store(view.OrientationTop.X, std::memory_order_relaxed);
-          h4fx::lisUy.store(view.OrientationTop.Y, std::memory_order_relaxed);
-          h4fx::lisUz.store(view.OrientationTop.Z, std::memory_order_relaxed);
-          h4fx::lisValid.store(1, std::memory_order_release);
-          g_ray.set_listener(MCC_GAME_HALO4,
-                             view.Position.X, view.Position.Y, view.Position.Z,
-                             view.OrientationFront.X, view.OrientationFront.Y, view.OrientationFront.Z,
-                             view.OrientationTop.X, view.OrientationTop.Y, view.OrientationTop.Z);
+        if (safe_get_listener(listener, view)) {
+          bool nonzero = (std::abs(view.Position.X) > 0.05f || std::abs(view.Position.Y) > 0.05f || std::abs(view.Position.Z) > 0.05f);
+          if (nonzero && !worldReady && now >= activeAt + 2500) {
+            worldReady = true;
+            if (nextProbe > now + 200) nextProbe = now + 200;
+            logline("Gameplay listener active (%.1f, %.1f, %.1f); enabling route attachment",
+                    view.Position.X, view.Position.Y, view.Position.Z);
+          }
+          if (loaded && g_ray.set_listener) {
+            h4fx::lisPx.store(view.Position.X, std::memory_order_relaxed);
+            h4fx::lisPy.store(view.Position.Y, std::memory_order_relaxed);
+            h4fx::lisPz.store(view.Position.Z, std::memory_order_relaxed);
+            h4fx::lisFx.store(view.OrientationFront.X, std::memory_order_relaxed);
+            h4fx::lisFy.store(view.OrientationFront.Y, std::memory_order_relaxed);
+            h4fx::lisFz.store(view.OrientationFront.Z, std::memory_order_relaxed);
+            h4fx::lisUx.store(view.OrientationTop.X, std::memory_order_relaxed);
+            h4fx::lisUy.store(view.OrientationTop.Y, std::memory_order_relaxed);
+            h4fx::lisUz.store(view.OrientationTop.Z, std::memory_order_relaxed);
+            h4fx::lisValid.store(1, std::memory_order_release);
+            g_ray.set_listener(MCC_GAME_HALO4,
+                               view.Position.X, view.Position.Y, view.Position.Z,
+                               view.OrientationFront.X, view.OrientationFront.Y, view.OrientationFront.Z,
+                               view.OrientationTop.X, view.OrientationTop.Y, view.OrientationTop.Z);
+          }
         }
       }
     }
-    if (!active) {
-      active = true;
-      nextProbe = now + 250;
-      nextReport = now + 2000;
-      logline("Wwise ready; waiting for campaign banks");
+    if (!worldReady && now >= activeAt + 6000) {
+      worldReady = true;
     }
     if (loaded) {
       observe();
@@ -284,21 +457,21 @@ struct Run {
       else
         h4mix::stats.present = 0;
     }
-    if (now >= nextProbe) {
-      // Bound discovery work on the presentation thread. First pass starts
-      // with the baseline and grenade routes. Recheck for bank changes.
+    if (worldReady && now >= nextProbe) {
+      // Bound discovery work. Only attach AFTER level loading has finished (worldReady)
+      // so LoadBank / SetActorMixerEffect NEVER race Halo 4's m020.map partition loader!
       LARGE_INTEGER startTime{}, frequency{};
       QueryPerformanceFrequency(&frequency);
       QueryPerformanceCounter(&startTime);
       unsigned attached = 0;
-      for (unsigned scanned = 0; scanned < 24 && attached < 6 && now >= nextProbe; ++scanned) {
+      for (unsigned scanned = 0; scanned < 12 && attached < 3 && now >= nextProbe; ++scanned) {
         LARGE_INTEGER current{};
         QueryPerformanceCounter(&current);
         if (scanned && (current.QuadPart - startTime.QuadPart) * 2000 >= frequency.QuadPart) break;
         const auto i = nextRoute++;
         if (nextRoute == std::size(cases)) {
           nextRoute = 0;
-          nextProbe = now + 400;
+          nextProbe = now + (loaded ? 2500 : 600);
         }
         int result = 0;
         auto match = api.present(i, result);

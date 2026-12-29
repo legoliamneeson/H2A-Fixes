@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include "../../ray-audio/mcc_ray_dsp.h"
 namespace h4mix {
 inline constexpr unsigned maxVoices = 128;
 struct Metrics {
@@ -13,7 +14,7 @@ struct Metrics {
       nonzero{}, fallback{}, stale{}, underruns{}, tails{}, resumed{}, late{}, total{}, summit{}, objects{},
       above{}, peak{}, peakUp{}, capacity{}, bed{}, restarts{};
   std::atomic<ULONGLONG> output{}, present{}, retry{}, fadeUntil{};
-  std::atomic<bool> enabled{true}, strong{true}, running{}, steamHrtf{false};
+  std::atomic<bool> enabled{true}, strong{false}, running{}, steamHrtf{false};
   std::atomic<HRESULT> status{S_FALSE};
   std::atomic<unsigned> generation{};
   bool healthy(ULONGLONG now) const {
@@ -83,7 +84,7 @@ struct TopReflAcc {
     float g1 = std::sqrt(r * f);
     float g2 = std::sqrt((1.f - r) * (1.f - f));
     float g3 = std::sqrt(r * (1.f - f));
-    EnterCriticalSection(&cs);
+    if (!TryEnterCriticalSection(&cs)) return;
     LONG base_wr = rd + 960;
     if (wr < base_wr) wr = base_wr;
     LONG w = base_wr;
@@ -135,7 +136,8 @@ struct Redirect {
   // The dry path is changed only after reserving space for this same block.
   bool route(Queue &q, uint64_t instance, float *pcm, unsigned n,
              const Ray &ray, ULONGLONG now, bool authored = false,
-             float *right = nullptr) {
+             float *right = nullptr, float nodeGain = 1.f,
+             float nodeMaxDist = 40.f) {
     blockPeak = 0;
     auto w = q.head.load(std::memory_order_relaxed);
     if (!stats.healthy(now) || w - q.tail.load() >= 3 || !n || n > 2048) {
@@ -155,10 +157,11 @@ struct Redirect {
       const bool isSh = stats.steamHrtf.load() && !authored;
       if (ray.elevation <= .07f)
         ++stats.low;
-      if (ray.distance >= 40)
+      const float effRange = std::clamp(nodeMaxDist, 5.f, 40.f);
+      if (ray.distance >= effRange)
         ++stats.farAway;
       const float rangeGain =
-          std::clamp((40.f - ray.distance) / 20.f, 0.f, 1.f);
+          std::clamp((effRange - ray.distance) / std::max(3.f, effRange * 0.45f), 0.f, 1.f);
       if (isSh) {
         const float nearFade = std::clamp((ray.distance - .8f) / 1.0f, 0.f, 1.f);
         // Keep ear-level pre-fader impacts/physics balanced with vanilla (0.30) while elevated cues stay crisp (0.58)
@@ -181,12 +184,14 @@ struct Redirect {
     p.time = now;
     p.count = n;
     p.ray = last;
-    // Pre-fader PCM lacks the Wwise bus and distance gains. Bound the wet
-    // level.
-    float gain = strong ? .48f / (1 + .065f * last.distance)
-                        : .29f / (1 + .09f * last.distance);
+    // Pre-fader PCM lacks the Wwise bus and distance gains. Scale by the node's
+    // Wwise HIRC authored attenuation (nodeGain) and keep overhead headroom
+    // calibrated to match Halo CE & Halo 2 without overpowering the ear-level mix!
+    const float gScale = std::clamp(nodeGain, 0.04f, 1.f);
+    float gain = (strong ? .32f / (1 + .075f * last.distance)
+                         : .21f / (1 + .095f * last.distance)) * gScale;
     if (stats.steamHrtf.load() && last.elevation <= .07f) {
-      gain = .26f / (1 + .095f * last.distance);
+      gain = (.26f / (1 + .095f * last.distance)) * std::clamp(std::sqrt(gScale), 0.35f, 1.f);
     }
     // A new effect has no previous routing state. Preserve its attack, but
     // continue smoothing movement between successive blocks of the same sound.
@@ -204,7 +209,7 @@ struct Redirect {
       level += (gain - level) * .00065f;
       float sample = right ? (pcm[i] + right[i]) * .5f : pcm[i];
       float sent = std::isfinite(sample) ? sample * mix : 0;
-      p.samples[i] = std::clamp(sent * level, -.25f, .25f);
+      p.samples[i] = mcc_soft_clip(sent * level, 0.16f, 0.22f);
       peak = std::max(peak, std::abs(p.samples[i]));
       const bool pullDry = !stats.steamHrtf.load() || (last.elevation > .07f);
       if (pullDry) {

@@ -22,6 +22,16 @@
 
 #define MCC_RAY_DELAY_CAP 3072
 
+/* C1-continuous soft-knee limiter (exact value & unit slope at +/-knee,
+   asymptotically approaches +/-ceil_v with ZERO step discontinuity/pop!) */
+static inline float mcc_soft_clip(float x, float knee, float ceil_v) {
+    float span = ceil_v - knee;
+    if (span <= 1e-5f) return x > ceil_v ? ceil_v : (x < -ceil_v ? -ceil_v : x);
+    if (x > knee)  return knee + span * tanhf((x - knee) / span);
+    if (x < -knee) return -knee + span * tanhf((x + knee) / span);
+    return x;
+}
+
 typedef struct MccRayVoiceDsp {
     float lp1_l, lp2_l, lp_occ_l;   /* 3-band split + 2nd-pole occlusion LPF (ch 0) */
     float lp1_r, lp2_r, lp_occ_r;   /* 3-band split + 2nd-pole occlusion LPF (ch 1) */

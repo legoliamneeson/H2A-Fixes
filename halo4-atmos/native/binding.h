@@ -15,11 +15,55 @@ inline constexpr Target cases[] = {
 
 // v88 listener-relative, fixed positions verified by audit_paths.py.
 // Distances are stored in hundredths of a game unit in the preset.
+// Presets 5..36 encode Wwise HIRC per-node authored volume & attenuation range
+// in the upper 16 bits: ((range_m & 0xFF) << 24) | ((gain_pct & 0xFF) << 16).
+// Presets 37..68 add NO_OCCLUDE_FLAG (0x8000) for authored environmental/scenery/machine
+// nodes embedded in level geometry so Embree never muffles them below the vanilla mix.
 constexpr unsigned masterBus = 3803692087U, soloPreset = preset + 4;
-constexpr unsigned depths[] = {0, 350, 400, 500, 0xffffffffU};
+constexpr unsigned NO_OCCLUDE_FLAG = 0x8000u;
+constexpr unsigned packGainRange(unsigned gain_pct, unsigned range_m, bool no_occlude = false) {
+  return ((range_m & 0xFFu) << 24) | ((gain_pct & 0xFFu) << 16) |
+         (no_occlude ? NO_OCCLUDE_FLAG : 0u);
+}
+constexpr unsigned depths[] = {
+    0, 350, 400, 500, 0xffffffffU,
+    // Normal 3D nodes (sub 0..31): gain_pct = 100..4%, range = 8 / 18 / 35 / 60 m
+    packGainRange(100, 8), packGainRange(100, 18), packGainRange(100, 35), packGainRange(100, 60),
+    packGainRange(71, 8),  packGainRange(71, 18),  packGainRange(71, 35),  packGainRange(71, 60),
+    packGainRange(50, 8),  packGainRange(50, 18),  packGainRange(50, 35),  packGainRange(50, 60),
+    packGainRange(35, 8),  packGainRange(35, 18),  packGainRange(35, 35),  packGainRange(35, 60),
+    packGainRange(25, 8),  packGainRange(25, 18),  packGainRange(25, 35),  packGainRange(25, 60),
+    packGainRange(18, 8),  packGainRange(18, 18),  packGainRange(18, 35),  packGainRange(18, 60),
+    packGainRange(10, 8),  packGainRange(10, 18),  packGainRange(10, 35),  packGainRange(10, 60),
+    packGainRange(4, 8),   packGainRange(4, 18),   packGainRange(4, 35),   packGainRange(4, 60),
+    // Environmental/scenery/machine NO_OCCLUDE nodes (sub 32..63)
+    packGainRange(100, 8, true), packGainRange(100, 18, true), packGainRange(100, 35, true), packGainRange(100, 60, true),
+    packGainRange(71, 8, true),  packGainRange(71, 18, true),  packGainRange(71, 35, true),  packGainRange(71, 60, true),
+    packGainRange(50, 8, true),  packGainRange(50, 18, true),  packGainRange(50, 35, true),  packGainRange(50, 60, true),
+    packGainRange(35, 8, true),  packGainRange(35, 18, true),  packGainRange(35, 35, true),  packGainRange(35, 60, true),
+    packGainRange(25, 8, true),  packGainRange(25, 18, true),  packGainRange(25, 35, true),  packGainRange(25, 60, true),
+    packGainRange(18, 8, true),  packGainRange(18, 18, true),  packGainRange(18, 35, true),  packGainRange(18, 60, true),
+    packGainRange(10, 8, true),  packGainRange(10, 18, true),  packGainRange(10, 35, true),  packGainRange(10, 60, true),
+    packGainRange(4, 8, true),   packGainRange(4, 18, true),   packGainRange(4, 35, true),   packGainRange(4, 60, true),
+};
+struct NodeGainEntry {
+  unsigned node, sub;
+};
+inline constexpr NodeGainEntry nodeGains[] = {
+#include "node_gains.inc"
+};
 constexpr unsigned presetFor(unsigned node) {
-  return preset + (node == 510511161 ? 1 : node == 826432265 ? 2 :
-                   node == 451003547 ? 3 : 0);
+  if (node == 510511161) return preset + 1;
+  if (node == 826432265) return preset + 2;
+  if (node == 451003547) return preset + 3;
+  size_t lo = 0, hi = std::size(nodeGains);
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (nodeGains[mid].node < node) lo = mid + 1;
+    else if (nodeGains[mid].node > node) hi = mid;
+    else return preset + 5 + nodeGains[mid].sub;
+  }
+  return preset;
 }
 struct Bank {
   alignas(16) unsigned char bytes[48 + 24 * std::size(depths)]{};

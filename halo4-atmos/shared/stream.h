@@ -22,6 +22,7 @@ struct Stream {
   SteamHrtfVoice shTop[4]{};
   float shLimEnv = 0.f;
   float shLpL = 0.f, shLpR = 0.f;
+  float topLimEnv = 0.f;
   uint64_t shOwner[64]{};
   Mixer mixer;
   int active = 0, limit = 0;
@@ -177,10 +178,11 @@ struct Stream {
       for (UINT32 k = 0; k < n; ++k) {
         float l = out_lr[k * 2 + 0];
         float r = out_lr[k * 2 + 1];
-        shLpL += 0.32f * (l - shLpL);
-        shLpR += 0.32f * (r - shLpR);
-        l += 0.35f * (l - shLpL);
-        r += 0.35f * (r - shLpR);
+        // Calibrated MIT KEMAR pinna air-shelf (+1.8 dB above ~4.5 kHz, zero harsh sibilance)
+        shLpL += 0.44f * (l - shLpL);
+        shLpR += 0.44f * (r - shLpR);
+        l += 0.22f * (l - shLpL);
+        r += 0.22f * (r - shLpR);
         float pk = std::max(std::abs(l), std::abs(r));
         if (pk > shLimEnv) shLimEnv += (pk - shLimEnv) * 0.04f;
         else shLimEnv += (pk - shLimEnv) * 0.00025f;
@@ -232,10 +234,21 @@ struct Stream {
         if (n <= 2048) {
           static float topBuf[4][2048];
           if (pullTopRefl(topBuf[0], topBuf[1], topBuf[2], topBuf[3], n)) {
-            for (int c = 0; c < 4; ++c) {
-              for (UINT32 k = 0; k < n; ++k) {
-                float s = out.bed[8 + c][k] + topBuf[c][k];
-                if (s > 0.95f || s < -0.95f) s = std::tanh(s);
+            for (UINT32 k = 0; k < n; ++k) {
+              float tv[4];
+              float pk = 0.f;
+              for (int c = 0; c < 4; ++c) {
+                tv[c] = out.bed[8 + c][k] + topBuf[c][k];
+                pk = std::max(pk, std::abs(tv[c]));
+              }
+              // Smooth linked 4-channel overhead peak-envelope limiter (keeps ceiling reverb &
+              // early reflections lush and balanced without overpowering ear-level speakers!)
+              topLimEnv += (pk - topLimEnv) * (pk > topLimEnv ? 0.05f : 0.00018f);
+              const float lg = (topLimEnv > 0.62f) ? (0.62f / topLimEnv) : 1.f;
+              for (int c = 0; c < 4; ++c) {
+                float s = tv[c] * lg;
+                if (s > 0.66f)       s = 0.66f + 0.12f * std::tanh((s - 0.66f) / 0.12f);
+                else if (s < -0.66f) s = -0.66f + 0.12f * std::tanh((s + 0.66f) / 0.12f);
                 out.bed[8 + c][k] = s;
               }
             }

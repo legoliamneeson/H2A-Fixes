@@ -87,7 +87,8 @@ struct Reader {
         auto n = std::min(frames - filled, p.count - q.cursor);
         for (unsigned k = 0; k < n; ++k) {
           float s = p.samples[q.cursor + k] * smix.dyn_gain;
-          if (s > 0.95f || s < -0.95f) s = 0.95f * std::tanh(s / 0.95f);
+          if (s > 0.86f)       s = 0.86f + 0.11f * std::tanh((s - 0.86f) / 0.11f);
+          else if (s < -0.86f) s = -0.86f + 0.11f * std::tanh((s + 0.86f) / 0.11f);
           dst[filled + k] = s;
         }
         filled += n;
@@ -151,6 +152,7 @@ inline void render(unsigned generation) {
       bool a = topRefl.pull(t0, t1, t2, t3, n);
       H4SpeakerMix smix{};
       if (mixGet) mixGet(&smix);
+      bool hasRev = false;
       if (reverbPull && n <= 2048) {
         static float rq[4][2048];
         if (reverbPull(rq[0], rq[1], rq[2], rq[3], int(n))) {
@@ -161,8 +163,10 @@ inline void render(unsigned generation) {
             t3[k] = (t3[k] + rq[3][k]) * smix.height_gain;
           }
           a = true;
+          hasRev = true;
         }
-      } else if (a && smix.height_gain != 1.f) {
+      }
+      if (!hasRev && a && smix.height_gain != 1.f) {
         for (UINT32 k = 0; k < n; ++k) {
           t0[k] *= smix.height_gain; t1[k] *= smix.height_gain;
           t2[k] *= smix.height_gain; t3[k] *= smix.height_gain;

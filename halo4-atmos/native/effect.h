@@ -88,17 +88,28 @@ struct Effect final : AK::IAkInPlaceEffectPlugin {
 #else
   Slot *sink = nullptr;
   h4mix::Redirect redirect{};
-  bool sampled = false, sent = false;
+  bool sampled = false, sent = false, noOcclude = false;
   unsigned peakBand = 0;
   unsigned index = 0, depth = 0;
+  float nodeGain = 1.f;
+  float nodeMaxDist = 35.f;
   float masterGain = 1.f;
 #endif
   uint64_t instance = 0;
   AKRESULT Init(AK::IAkPluginMemAlloc *, AK::IAkEffectPluginContext *c,
                 AK::IAkPluginParam *params, AkAudioFormat &fmt) override {
 #ifdef H4_SPATIAL
-    depth = params ? static_cast<Params *>(params)->depth : 0;
-    if (depth == 0xffffffffU) return AK_Success;
+    const unsigned raw = params ? static_cast<Params *>(params)->depth : 0;
+    if (raw == 0xffffffffU) {
+      depth = 0xffffffffU;
+      return AK_Success;
+    }
+    noOcclude = (raw & 0x8000u) != 0;
+    depth = raw & 0x7FFFu;
+    const unsigned gpct = (raw >> 16) & 0xFFu;
+    const unsigned md = (raw >> 24) & 0xFFu;
+    nodeGain = gpct ? (float(gpct) * 0.01f) : 1.f;
+    nodeMaxDist = md ? float(md) : 35.f;
 #endif
     context = c;
     rate = fmt.uSampleRate;
@@ -187,7 +198,7 @@ struct Effect final : AK::IAkInPlaceEffectPlugin {
       }
       return;
     }
-    if (!sink || !context || !b || !b->uValidFrames)
+    if (!sink || !context || !b || !b->uValidFrames || index >= h4mix::maxVoices)
       return;
 #if defined(PROBE_TEST) && !defined(SOLO_TEST)
     struct Silence {
@@ -254,73 +265,111 @@ struct Effect final : AK::IAkInPlaceEffectPlugin {
                              rayApi && rayApi->update_voice && lisValid.load(std::memory_order_acquire);
       MccRayVoiceParams rp{};
       if (allow_ray) {
-        float lpx = lisPx.load(std::memory_order_relaxed);
-        float lpy = lisPy.load(std::memory_order_relaxed);
-        float lpz = lisPz.load(std::memory_order_relaxed);
-        float fx = lisFx.load(std::memory_order_relaxed), fy = lisFy.load(std::memory_order_relaxed), fz = lisFz.load(std::memory_order_relaxed);
-        float ux = lisUx.load(std::memory_order_relaxed), uy = lisUy.load(std::memory_order_relaxed), uz = lisUz.load(std::memory_order_relaxed);
-        float fl = std::sqrt(fx*fx + fy*fy + fz*fz); if (fl > 1e-5f) { fx /= fl; fy /= fl; fz /= fl; }
-        float ul = std::sqrt(ux*ux + uy*uy + uz*uz); if (ul > 1e-5f) { ux /= ul; uy /= ul; uz /= ul; }
-        // Wwise left-handed: right = up x front
-        float rx = uy*fz - uz*fy, ry = uz*fx - ux*fz, rz = ux*fy - uy*fx;
-        float rl = std::sqrt(rx*rx + ry*ry + rz*rz); if (rl > 1e-5f) { rx /= rl; ry /= rl; rz /= rl; }
-        float az = pair.Azimuth(), el = std::clamp(pair.Elevation(), -1.55f, 1.55f);
-        float ce = std::cos(el);
-        float lf = dist * ce * std::cos(az);
-        float lr = dist * ce * std::sin(az);
-        float lu = dist * std::sin(el);
-        float ex = lpx + lf*fx + lr*rx + lu*ux;
-        float ey = lpy + lf*fy + lr*ry + lu*uy;
-        float ez = lpz + lf*fz + lr*rz + lu*uz;
-        rayApi->update_voice(context->GetGameObjectID(), MCC_GAME_HALO4, ex, ey, ez, &rp);
+        // Prefer Wwise's exact audio-thread GetGameObjectPosition (zero camera-turn lag and zero
+        // attenuation-scaling distortion!); fall back to listener+pair reconstruction only if unavailable.
+        float ex = 0.f, ey = 0.f, ez = 0.f;
+        bool gotExact = false;
+        AkSoundPosition srcPos{};
+        if (context->GetNumGameObjectPositions() >= 1 &&
+            context->GetGameObjectPosition(0, srcPos) == AK_Success &&
+            std::isfinite(srcPos.Position.X) && std::isfinite(srcPos.Position.Y) &&
+            std::isfinite(srcPos.Position.Z) &&
+            (std::abs(srcPos.Position.X) > 1e-4f || std::abs(srcPos.Position.Y) > 1e-4f ||
+             std::abs(srcPos.Position.Z) > 1e-4f)) {
+          ex = srcPos.Position.X;
+          ey = srcPos.Position.Y;
+          ez = srcPos.Position.Z;
+          gotExact = true;
+        }
+        if (!gotExact) {
+          float lpx = lisPx.load(std::memory_order_relaxed);
+          float lpy = lisPy.load(std::memory_order_relaxed);
+          float lpz = lisPz.load(std::memory_order_relaxed);
+          float fx = lisFx.load(std::memory_order_relaxed), fy = lisFy.load(std::memory_order_relaxed), fz = lisFz.load(std::memory_order_relaxed);
+          float ux = lisUx.load(std::memory_order_relaxed), uy = lisUy.load(std::memory_order_relaxed), uz = lisUz.load(std::memory_order_relaxed);
+          float fl = std::sqrt(fx*fx + fy*fy + fz*fz); if (fl > 1e-5f) { fx /= fl; fy /= fl; fz /= fl; }
+          float ul = std::sqrt(ux*ux + uy*uy + uz*uz); if (ul > 1e-5f) { ux /= ul; uy /= ul; uz /= ul; }
+          // Wwise left-handed: right = up x front
+          float rx = uy*fz - uz*fy, ry = uz*fx - ux*fz, rz = ux*fy - uy*fx;
+          float rl = std::sqrt(rx*rx + ry*ry + rz*rz); if (rl > 1e-5f) { rx /= rl; ry /= rl; rz /= rl; }
+          float az = pair.Azimuth(), el = std::clamp(pair.Elevation(), -1.55f, 1.55f);
+          float ce = std::cos(el);
+          float lf = dist * ce * std::cos(az);
+          float lr = dist * ce * std::sin(az);
+          float lu = dist * std::sin(el);
+          ex = lpx + lf*fx + lr*rx + lu*ux;
+          ey = lpy + lf*fy + lr*ry + lu*uy;
+          ez = lpz + lf*fz + lr*rz + lu*uz;
+        }
+        if (rayApi->update_voice_ex) {
+          // Authored environmental/scenery/machine emitters (often embedded inside rocks, towers,
+          // or walls) use emitter-side ray clearance (EnvClearanceM, default 3.5m): geometry within
+          // 3.5m of the emitter cannot occlude it, while walls/hills beyond 3.5m DO occlude it!
+          rayApi->update_voice_ex(context->GetGameObjectID(), MCC_GAME_HALO4, ex, ey, ez,
+                                  noOcclude ? -1.0f : 0.0f, &rp);
+        } else {
+          rayApi->update_voice(context->GetGameObjectID(), MCC_GAME_HALO4, ex, ey, ez, &rp);
+          if (noOcclude) {
+            rp.occlusion = 1.0f;
+            rp.eq_low = rp.eq_mid = rp.eq_high = 1.0f;
+          }
+        }
       } else {
         rp.valid = 0;
         rp.eq_low = rp.eq_mid = rp.eq_high = rp.occlusion = 1.0f;
       }
-      bool want_refl = (rp.valid && rate == 48000 && rp.ceiling_refl_gain > 0.03f);
-      float rbuf[512];
-      float stereo_tmp[512 * 2];
+      const bool hrtfOn = (rayApi && rayApi->hrtf_active && rayApi->hrtf_active() && rayApi->hrtf_mix_top_refl);
+      // Estimate post-fader loudness from Wwise HIRC nodeGain & attenuation maxDist so quiet
+      // pre-fader Foley/reloads NEVER blast the shared room reverb bus or overhead speakers!
+      const float distFade = (std::isfinite(dist) && dist < nodeMaxDist)
+                                 ? (1.f - dist / std::max(4.f, nodeMaxDist))
+                                 : 0.f;
+      const float wwiseVol = nodeGain * distFade / (1.f + 0.08f * std::max(0.f, dist));
+      const float rscale = (hrtfOn ? 0.12f : 0.085f) * wwiseVol;
+      const float revSend = std::min(0.16f, 0.13f * wwiseVol);
+      const bool want_refl = (rp.valid && rate == 48000 && dist >= 2.2f &&
+                              rp.ceiling_refl_gain > 0.04f && rscale >= 0.004f);
+      const bool want_rev = (allow_ray && rate == 48000 && dist >= 2.2f &&
+                             revSend >= 0.008f && rayApi && rayApi->reverb_push);
+      float rbuf[256];
+      float work[256 * 2];
       unsigned n_tot = b->uValidFrames;
       int ch = int(b->NumChannels());
       float *ch0 = b->GetChannel(0);
       float *ch1 = (ch == 2) ? b->GetChannel(1) : nullptr;
-      float rscale = 0.22f / (1.0f + 0.08f * std::max(0.f, pair.Distance()));
       float sx = std::sin(pair.Azimuth());
       float sz = -std::cos(pair.Azimuth());
       for (unsigned off = 0; off < n_tot; ) {
-        unsigned blk = std::min(512u, n_tot - off);
+        unsigned blk = std::min(256u, n_tot - off);
         int got_r = 0;
         if (ch == 1) {
           got_r = mcc_ray_dsp_process(&rayDsps[index], ch0 + off, int(blk), 1, int(rate), &rp, want_refl ? rbuf : nullptr);
         } else {
           for (unsigned k = 0; k < blk; ++k) {
-            stereo_tmp[k * 2 + 0] = ch0[off + k];
-            stereo_tmp[k * 2 + 1] = ch1[off + k];
+            work[k * 2 + 0] = ch0[off + k];
+            work[k * 2 + 1] = ch1[off + k];
           }
-          got_r = mcc_ray_dsp_process(&rayDsps[index], stereo_tmp, int(blk), 2, int(rate), &rp, want_refl ? rbuf : nullptr);
+          got_r = mcc_ray_dsp_process(&rayDsps[index], work, int(blk), 2, int(rate), &rp, want_refl ? rbuf : nullptr);
           for (unsigned k = 0; k < blk; ++k) {
-            ch0[off + k] = stereo_tmp[k * 2 + 0];
-            ch1[off + k] = stereo_tmp[k * 2 + 1];
+            ch0[off + k] = work[k * 2 + 0];
+            ch1[off + k] = work[k * 2 + 1];
           }
         }
         if (want_refl && got_r) {
           for (unsigned k = 0; k < blk; ++k) {
-            float rv = rbuf[k] * rscale;
-            if (rv > 0.26f || rv < -0.26f) rv = 0.26f * std::tanh(rv / 0.26f);
-            rbuf[k] = rv;
+            rbuf[k] = mcc_soft_clip(rbuf[k] * rscale, 0.12f, 0.18f);
           }
-          if (rayApi && rayApi->hrtf_active && rayApi->hrtf_active() && rayApi->hrtf_mix_top_refl) {
+          if (hrtfOn) {
             rayApi->hrtf_mix_top_refl(rbuf, int(blk), sx, sz);
           } else {
             h4mix::topRefl.push(rbuf, blk, sx, sz);
           }
         }
-        if (allow_ray && rate == 48000 && rayApi && rayApi->reverb_push) {
-          float rev_in[512];
+        if (want_rev) {
           for (unsigned k = 0; k < blk; ++k) {
-            rev_in[k] = ch1 ? 0.5f * (ch0[off + k] + ch1[off + k]) : ch0[off + k];
+            rbuf[k] = ch1 ? 0.5f * (ch0[off + k] + ch1[off + k]) : ch0[off + k];
           }
-          rayApi->reverb_push(rev_in, int(blk), 0.35f / (1.0f + 0.08f * std::max(0.f, pair.Distance())));
+          rayApi->reverb_push(rbuf, int(blk), revSend);
         }
         off += blk;
       }
@@ -338,20 +387,18 @@ struct Effect final : AK::IAkInPlaceEffectPlugin {
             float dx = std::sin(az) * std::cos(el);
             float dy = std::sin(el);
             float dz = -std::cos(az) * std::cos(el);
-            float g = 0.52f / (1.0f + 0.075f * pair.Distance());
-            float mono_b[512];
-            float lr_b[512 * 2];
+            float g = 0.52f * std::clamp(std::sqrt(nodeGain), 0.35f, 1.0f) / (1.0f + 0.075f * pair.Distance());
             for (unsigned off = 0; off < n_tot; ) {
-              unsigned blk = std::min(512u, n_tot - off);
+              unsigned blk = std::min(256u, n_tot - off);
               for (unsigned k = 0; k < blk; ++k) {
                 float m = ch1 ? 0.5f * (ch0[off + k] + ch1[off + k]) : ch0[off + k];
-                mono_b[k] = std::isfinite(m) ? m : 0.f;
+                rbuf[k] = std::isfinite(m) ? m : 0.f;
                 ch0[off + k] = 0.f;
                 if (ch1) ch1[off + k] = 0.f;
               }
-              steam_hrtf_voice_process(&shEng, &shVoices[index], mono_b, lr_b, int(blk),
+              steam_hrtf_voice_process(&shEng, &shVoices[index], rbuf, work, int(blk),
                                        dx, dy, dz, 1.0f, g, 0);
-              rayApi->hrtf_mix_lr(lr_b, int(blk));
+              rayApi->hrtf_mix_lr(work, int(blk));
               off += blk;
             }
           }
@@ -367,7 +414,8 @@ struct Effect final : AK::IAkInPlaceEffectPlugin {
     }
     bool signal = redirect.route(
         h4mix::queues[index], instance, b->GetChannel(0), b->uValidFrames, ray,
-        now, authored, b->NumChannels() == 2 ? b->GetChannel(1) : nullptr);
+        now, authored, b->NumChannels() == 2 ? b->GetChannel(1) : nullptr,
+        nodeGain, nodeMaxDist);
     // Bound telemetry to the first observation, onset, and louder bands.
     unsigned band = (redirect.blockPeak >= .001f) + (redirect.blockPeak >= .01f)
                     + (redirect.blockPeak >= .05f);

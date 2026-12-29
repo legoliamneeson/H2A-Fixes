@@ -342,6 +342,7 @@ private:
       if (mix_get) mix_get(&smix);
 
       // Drain 4-channel static overhead overflow bed (also keeps Atmos MAT locked ON 100% of the time)
+      static float top_lim_env = 0.0f;
       float *top_out[4]{};
       for (int k = 0; k < top_count; ++k) {
         if (!top_bed[k]) stream->ActivateSpatialAudioObject(top_types[k], &top_bed[k]);
@@ -359,12 +360,25 @@ private:
       LONG trd = top_rd;
       for (UINT32 f = 0; f < frames; ++f) {
         unsigned idx = (unsigned)((trd + (LONG)f) & RING_MASK) * 4;
+        float tv[4]{};
+        float pk = 0.0f;
         for (int k = 0; k < top_count; ++k) {
           float v = top_acc[idx + k];
           top_acc[idx + k] = 0.0f;
           if (has_rev) v += rev_q[k][f];
           v *= smix.height_gain;
-          if (v > 0.78f || v < -0.78f) v = 0.78f * tanhf(v / 0.78f);
+          tv[k] = v;
+          float av = fabsf(v);
+          if (av > pk) pk = av;
+        }
+        // Smooth linked peak-envelope limiter (prevents Dolby MAT hidden limiter pumping!)
+        if (pk > top_lim_env) top_lim_env += (pk - top_lim_env) * 0.05f;
+        else                  top_lim_env += (pk - top_lim_env) * 0.00018f;
+        float lg = (top_lim_env > 0.78f) ? (0.78f / top_lim_env) : 1.0f;
+        for (int k = 0; k < top_count; ++k) {
+          float v = tv[k] * lg;
+          if (v > 0.80f)       v = 0.80f + 0.12f * tanhf((v - 0.80f) / 0.12f);
+          else if (v < -0.80f) v = -0.80f + 0.12f * tanhf((v + 0.80f) / 0.12f);
           if (top_out[k]) top_out[k][f] = v;
         }
       }
@@ -441,14 +455,20 @@ private:
           } else {
             dyn_obj[i]->SetPosition(0.0f, 1.0f, -1.0f);
           }
-          float dvol = smix.dyn_gain;
-          if (dvol < 0.25f) dvol = 0.25f; else if (dvol > 1.99f) dvol = 1.99f;
-          dyn_obj[i]->SetVolume(dvol);
+          // Microsoft ISpatialAudioObject::SetVolume strictly requires [0.0, 1.0]!
+          // Always pass 1.0f to SetVolume and apply smix.dyn_gain in DSP PCM with soft-clipping.
+          dyn_obj[i]->SetVolume(1.0f);
 
           if (SUCCEEDED(dyn_obj[i]->GetBuffer(&buf, &blen)) && buf) {
             float *dst = reinterpret_cast<float *>(buf);
-            for (UINT32 f = 0; f < copy; ++f)
-              dst[f] = o.ring[(rd + (LONG)f) & RING_MASK];
+            float dvol = smix.dyn_gain;
+            if (dvol < 0.25f) dvol = 0.25f; else if (dvol > 1.99f) dvol = 1.99f;
+            for (UINT32 f = 0; f < copy; ++f) {
+              float s = o.ring[(rd + (LONG)f) & RING_MASK] * dvol;
+              if (s > 0.85f)       s = 0.85f + 0.11f * tanhf((s - 0.85f) / 0.11f);
+              else if (s < -0.85f) s = -0.85f + 0.11f * tanhf((s + 0.85f) / 0.11f);
+              dst[f] = s;
+            }
             if (copy > 0 && o.need_fadein) {
               UINT32 fi = copy < 128 ? copy : 128;
               for (UINT32 f = 0; f < fi; ++f) dst[f] *= (float)f / (float)fi;
@@ -584,7 +604,13 @@ private:
         float *out_lr = reinterpret_cast<float *>(raw);
         memset(out_lr, 0, (size_t)frames * 2 * sizeof(float));
 
-        // 1) Drain 4 overhead ceiling-reflection channels through Steam Audio Binaural HRTF
+        MccSpeakerMix smix{ 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 22.0f };
+        if (mix_get) mix_get(&smix);
+
+        // 1) Drain 4 overhead ceiling-reflection + shared Ambisonic reverb channels through Steam Audio HRTF
+        static float sh_rev_q[4][2048];
+        bool has_sh_rev = (reverb_pull && frames <= 2048 &&
+                           reverb_pull(sh_rev_q[0], sh_rev_q[1], sh_rev_q[2], sh_rev_q[3], (int)frames) != 0);
         EnterCriticalSection(&top_cs);
         LONG trd = top_rd;
         float top_peak[4]{};
@@ -593,7 +619,10 @@ private:
           for (int k = 0; k < 4; ++k) {
             float v = top_acc[idx + k];
             top_acc[idx + k] = 0.0f;
-            if (v > 0.70f || v < -0.70f) v = 0.70f * tanhf(v / 0.70f);
+            if (has_sh_rev) v += sh_rev_q[k][f];
+            v *= smix.height_gain;
+            if (v > 0.65f)       v = 0.65f + 0.13f * tanhf((v - 0.65f) / 0.13f);
+            else if (v < -0.65f) v = -0.65f + 0.13f * tanhf((v + 0.65f) / 0.13f);
             top_tmp[k][f] = v;
             float av = fabsf(v);
             if (av > top_peak[k]) top_peak[k] = av;
@@ -615,10 +644,11 @@ private:
           LONG rd = o.rd, wr = o.wr;
           LONG avail = wr - rd;
           if (!o.primed) {
-            if (avail >= 256) { o.primed = 1; o.need_fadein = 1; }
+            // 30ms (1440 samples) priming cleanly absorbs FMOD/XAudio2 vs WASAPI jitter (0 SteamHRTF pops!)
+            if (avail >= 1440) { o.primed = 1; o.need_fadein = 1; }
             else avail = 0;
           }
-          if (avail > (RING_FRAMES / 2)) { rd = wr - 1920; avail = wr - rd; o.need_fadein = 1; }
+          if (avail > (RING_FRAMES / 2)) { rd = wr - 2400; avail = wr - rd; o.need_fadein = 1; }
           if (dyn_live[i] && o.primed && avail > 0 && avail < (LONG)frames) InterlockedIncrement(&stat_obj_under);
           if (avail > 0) { dyn_live[i] = 1; dyn_idle[i] = 0; }
           else if (dyn_live[i]) { dyn_idle[i]++; }
@@ -627,14 +657,14 @@ private:
           UINT32 copy = (avail > 0) ? ((UINT32)avail < frames ? (UINT32)avail : frames) : 0;
           for (UINT32 f = 0; f < copy; ++f) mono_tmp[f] = o.ring[(rd + (LONG)f) & RING_MASK];
           if (copy > 0 && o.need_fadein) {
-            UINT32 fi = copy < 128 ? copy : 128;
-            for (UINT32 f = 0; f < fi; ++f) mono_tmp[f] *= (float)f / (float)fi;
+            UINT32 fi = copy < 96 ? copy : 96;
+            for (UINT32 f = 0; f < fi; ++f) mono_tmp[f] *= (float)(f + 1) / (float)fi;
             o.need_fadein = 0;
           }
           if (copy > 0) o.last_s = mono_tmp[copy - 1];
           if (copy < frames) {
             float lv = o.last_s;
-            for (UINT32 f = copy; f < frames; ++f) { lv *= 0.85f; mono_tmp[f] = lv; }
+            for (UINT32 f = copy; f < frames; ++f) { lv *= 0.94f; mono_tmp[f] = lv; }
             o.last_s = lv; o.need_fadein = 1;
           }
           if (copy > 0) InterlockedExchange(&o.rd, rd + (LONG)copy);
@@ -645,15 +675,19 @@ private:
             float h = hypotf(tx, tz), r = hypotf(h, ty);
             float az = h > 0.001f ? atan2f(tx, -tz) : o.azimuth;
             float el = atan2f(ty, h);
+            if (el > 0.0f) {
+              el = el * smix.elevation_lift;
+              if (el > 1.54f) el = 1.54f;
+            }
             if (!o.cur_init) {
               o.azimuth = az; o.elevation = el; o.radius = r;
               o.cur_sx = tx; o.cur_sy = ty; o.cur_sz = tz; o.cur_init = 1;
             } else {
               float dt = (float)frames / 48000.0f;
-              float alpha = 1.0f - expf(-dt / 0.025f);
+              float tau = (smix.turn_smooth_ms > 5.0f ? smix.turn_smooth_ms : 22.0f) * 0.001f;
+              float alpha = 1.0f - expf(-dt / tau);
               float delta = remainderf(az - o.azimuth, 6.283185307f);
-              float limit = 48.0f * dt;
-              o.azimuth += fminf(limit, fmaxf(-limit, delta * alpha));
+              o.azimuth += delta * alpha;
               o.elevation += (el - o.elevation) * alpha;
               o.radius += (r - o.radius) * alpha;
             }
@@ -662,7 +696,9 @@ private:
             dy = o.radius * sinf(o.elevation);
             dz = -plane * cosf(o.azimuth);
           }
-          steam_hrtf_voice_process(&sh, &voices[i], mono_tmp, out_lr, frames, dx, dy, dz, 1.0f, 0.78f, 1);
+          float sh_g = 0.78f * smix.dyn_gain;
+          if (sh_g > 1.35f) sh_g = 1.35f;
+          steam_hrtf_voice_process(&sh, &voices[i], mono_tmp, out_lr, frames, dx, dy, dz, 1.0f, sh_g, 1);
 
           if (dyn_idle[i] > 35) {
             dyn_live[i] = 0; dyn_idle[i] = 0; o.primed = 0; o.cur_init = 0;
@@ -674,10 +710,11 @@ private:
         for (UINT32 f = 0; f < frames; ++f) {
           float l = out_lr[f * 2 + 0];
           float r = out_lr[f * 2 + 1];
-          sh_lpl += 0.32f * (l - sh_lpl);
-          sh_lpr += 0.32f * (r - sh_lpr);
-          l += 0.35f * (l - sh_lpl);
-          r += 0.35f * (r - sh_lpr);
+          // Calibrated MIT KEMAR pinna air-shelf (+1.8 dB above ~4.5 kHz, zero harsh sibilance)
+          sh_lpl += 0.44f * (l - sh_lpl);
+          sh_lpr += 0.44f * (r - sh_lpr);
+          l += 0.22f * (l - sh_lpl);
+          r += 0.22f * (r - sh_lpr);
           float pk = fabsf(l);
           float pr = fabsf(r);
           if (pr > pk) pk = pr;
