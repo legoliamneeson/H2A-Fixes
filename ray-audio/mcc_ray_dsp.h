@@ -70,15 +70,27 @@ static inline int mcc_ray_dsp_process(
     float *refl_out)
 {
     if (!d || !pcm || frames <= 0 || channels < 1) return 0;
-    if (!d->initialized) mcc_ray_dsp_reset(d);
+    if (!d->initialized ||
+        !isfinite(d->cur_low) || !isfinite(d->cur_mid) || !isfinite(d->cur_high) ||
+        !isfinite(d->cur_occ) || !isfinite(d->cur_refl_gain) || !isfinite(d->cur_delay_samp) ||
+        !isfinite(d->lp1_l) || !isfinite(d->lp2_l) || !isfinite(d->lp_occ_l) ||
+        !isfinite(d->lp1_r) || !isfinite(d->lp2_r) || !isfinite(d->lp_occ_r) ||
+        !isfinite(d->refl_lp) || !isfinite(d->refl_hp)) {
+        mcc_ray_dsp_reset(d);
+    }
 
-    float tgt_lo  = (p && p->valid) ? p->eq_low  : 1.0f;
-    float tgt_mi  = (p && p->valid) ? p->eq_mid  : 1.0f;
-    float tgt_hi  = (p && p->valid) ? p->eq_high : 1.0f;
-    float tgt_occ = (p && p->valid) ? p->occlusion : 1.0f;
-    float tgt_rg  = (p && p->valid) ? p->ceiling_refl_gain : 0.0f;
+    float tgt_lo  = (p && p->valid && isfinite(p->eq_low))  ? p->eq_low  : 1.0f;
+    float tgt_mi  = (p && p->valid && isfinite(p->eq_mid))  ? p->eq_mid  : 1.0f;
+    float tgt_hi  = (p && p->valid && isfinite(p->eq_high)) ? p->eq_high : 1.0f;
+    float tgt_occ = (p && p->valid && isfinite(p->occlusion)) ? p->occlusion : 1.0f;
+    float tgt_rg  = (p && p->valid && isfinite(p->ceiling_refl_gain)) ? p->ceiling_refl_gain : 0.0f;
+    if (tgt_lo  < 0.05f) tgt_lo  = 0.05f; else if (tgt_lo  > 1.5f) tgt_lo  = 1.5f;
+    if (tgt_mi  < 0.05f) tgt_mi  = 0.05f; else if (tgt_mi  > 1.5f) tgt_mi  = 1.5f;
+    if (tgt_hi  < 0.05f) tgt_hi  = 0.05f; else if (tgt_hi  > 1.5f) tgt_hi  = 1.5f;
+    if (tgt_occ < 0.0f)  tgt_occ = 0.0f;  else if (tgt_occ > 1.0f) tgt_occ = 1.0f;
+    if (tgt_rg  < 0.0f)  tgt_rg  = 0.0f;  else if (tgt_rg  > 1.0f) tgt_rg  = 1.0f;
     float sr = (sample_rate >= 8000 && sample_rate <= 96000) ? (float)sample_rate : 48000.0f;
-    float tgt_ds = (p && p->valid) ? (p->ceiling_refl_delay_ms * 0.001f * sr) : 480.0f;
+    float tgt_ds = (p && p->valid && isfinite(p->ceiling_refl_delay_ms)) ? (p->ceiling_refl_delay_ms * 0.001f * sr) : 480.0f;
     if (tgt_ds < 48.0f) tgt_ds = 48.0f;
     if (tgt_ds > (float)(MCC_RAY_DELAY_CAP - 4)) tgt_ds = (float)(MCC_RAY_DELAY_CAP - 4);
 
@@ -123,23 +135,25 @@ static inline int mcc_ray_dsp_process(
 
         float post_mono = 0.0f;
         if (channels == 1) {
-            float x = pcm[i];
+            float x = isfinite(pcm[i]) ? pcm[i] : 0.0f;
             lp1l += a1 * (x - lp1l);
             lp2l += a2 * (x - lp2l);
             float y = lp1l * glo + (lp2l - lp1l) * gmi + (x - lp2l) * ghi;
             lpol += a_occ * (y - lpol);
             float out = y + (lpol - y) * occ_blend;
+            if (!isfinite(out)) out = x;
             pcm[i] = out;
             post_mono = out;
         } else {
-            float xl = pcm[i * channels + 0];
-            float xr = pcm[i * channels + 1];
+            float xl = isfinite(pcm[i * channels + 0]) ? pcm[i * channels + 0] : 0.0f;
+            float xr = isfinite(pcm[i * channels + 1]) ? pcm[i * channels + 1] : 0.0f;
 
             lp1l += a1 * (xl - lp1l);
             lp2l += a2 * (xl - lp2l);
             float yl = lp1l * glo + (lp2l - lp1l) * gmi + (xl - lp2l) * ghi;
             lpol += a_occ * (yl - lpol);
             float ol = yl + (lpol - yl) * occ_blend;
+            if (!isfinite(ol)) ol = xl;
             pcm[i * channels + 0] = ol;
 
             lp1r += a1 * (xr - lp1r);
@@ -147,6 +161,7 @@ static inline int mcc_ray_dsp_process(
             float yr = lp1r * glo + (lp2r - lp1r) * gmi + (xr - lp2r) * ghi;
             lpor += a_occ * (yr - lpor);
             float or_ = yr + (lpor - yr) * occ_blend;
+            if (!isfinite(or_)) or_ = xr;
             pcm[i * channels + 1] = or_;
 
             post_mono = 0.5f * (ol + or_);

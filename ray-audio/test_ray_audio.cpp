@@ -36,31 +36,40 @@ int main() {
 
     // Voice 1: close open line-of-sight (2m ahead in cryo bay)
     // Voice 2: far behind solid ship bulkheads (45m away across multiple walls)
-    // Voice 3: same far multi-wall source WITH 3.5m emitter-side clearance (MUST STILL be occluded by far walls!)
-    MccRayVoiceParams p_open{}, p_wall{}, p_far_clr{};
+    // Voice 3: far multi-wall source WITH 4.5m 3D sphere clearance (MUST STILL be occluded by walls outside 4.5m!)
+    // Voice 4: near emitter INSIDE 4.5m 3D sphere clearance (MUST be unoccluded AND produce ZERO NaNs!)
+    // Voice 5: emitter right outside 4.5m sphere (5.0m away, ray_to_lis < 1.5m -> MUST produce ZERO NaNs!)
+    MccRayVoiceParams p_open{}, p_wall{}, p_far_clr{}, p_near_clr{}, p_edge_clr{};
     for (int iter = 0; iter < 8; ++iter) {
         api.update_voice(0x1001, MCC_GAME_HALO1, -170.39f, 1.94f, -1.26f, &p_open);
         api.update_voice(0x1002, MCC_GAME_HALO1, -125.00f, 1.94f, 40.00f, &p_wall);
         if (api.update_voice_ex) {
             api.update_voice_ex(0x1003, MCC_GAME_HALO1, -125.00f, 1.94f, 40.00f, -1.0f, &p_far_clr);
+            api.update_voice_ex(0x1004, MCC_GAME_HALO1, -170.39f, 1.94f, -1.26f, -1.0f, &p_near_clr);
+            api.update_voice_ex(0x1005, MCC_GAME_HALO1, -167.39f, 1.94f, -1.26f, -1.0f, &p_edge_clr);
         }
         Sleep(45);
     }
 
-    printf("[OPEN]    valid=%d occ=%.3f trans=(%.3f,%.3f,%.3f) eq=(%.3f,%.3f,%.3f) ceil_g=%.3f delay=%.1fms rt60=(%.2f,%.2f,%.2f)\n",
-           p_open.valid, p_open.occlusion,
-           p_open.transmission[0], p_open.transmission[1], p_open.transmission[2],
-           p_open.eq_low, p_open.eq_mid, p_open.eq_high,
+    auto all_finite = [](const MccRayVoiceParams &p) {
+        return std::isfinite(p.occlusion) && std::isfinite(p.eq_low) && std::isfinite(p.eq_mid) &&
+               std::isfinite(p.eq_high) && std::isfinite(p.ceiling_refl_gain) &&
+               std::isfinite(p.ceiling_refl_delay_ms) && std::isfinite(p.reverb_wet) &&
+               std::isfinite(p.reverb_rt60[0]) && std::isfinite(p.reverb_rt60[1]) && std::isfinite(p.reverb_rt60[2]);
+    };
+
+    printf("[OPEN]     valid=%d occ=%.3f eq=(%.3f,%.3f,%.3f) ceil_g=%.3f delay=%.1fms rt60=(%.2f,%.2f,%.2f)\n",
+           p_open.valid, p_open.occlusion, p_open.eq_low, p_open.eq_mid, p_open.eq_high,
            p_open.ceiling_refl_gain, p_open.ceiling_refl_delay_ms,
            p_open.reverb_rt60[0], p_open.reverb_rt60[1], p_open.reverb_rt60[2]);
-    printf("[WALL]    valid=%d occ=%.3f trans=(%.3f,%.3f,%.3f) eq=(%.3f,%.3f,%.3f) ceil_g=%.3f delay=%.1fms rt60=(%.2f,%.2f,%.2f)\n",
-           p_wall.valid, p_wall.occlusion,
-           p_wall.transmission[0], p_wall.transmission[1], p_wall.transmission[2],
-           p_wall.eq_low, p_wall.eq_mid, p_wall.eq_high,
-           p_wall.ceiling_refl_gain, p_wall.ceiling_refl_delay_ms,
-           p_wall.reverb_rt60[0], p_wall.reverb_rt60[1], p_wall.reverb_rt60[2]);
-    printf("[FAR_CLR] valid=%d occ=%.3f eq=(%.3f,%.3f,%.3f)\n",
-           p_far_clr.valid, p_far_clr.occlusion, p_far_clr.eq_low, p_far_clr.eq_mid, p_far_clr.eq_high);
+    printf("[WALL]     valid=%d occ=%.3f eq=(%.3f,%.3f,%.3f) ceil_g=%.3f\n",
+           p_wall.valid, p_wall.occlusion, p_wall.eq_low, p_wall.eq_mid, p_wall.eq_high, p_wall.ceiling_refl_gain);
+    printf("[FAR_CLR]  valid=%d occ=%.3f eq=(%.3f,%.3f,%.3f) ceil_g=%.3f\n",
+           p_far_clr.valid, p_far_clr.occlusion, p_far_clr.eq_low, p_far_clr.eq_mid, p_far_clr.eq_high, p_far_clr.ceiling_refl_gain);
+    printf("[NEAR_CLR] valid=%d occ=%.3f eq=(%.3f,%.3f,%.3f) ceil_g=%.3f\n",
+           p_near_clr.valid, p_near_clr.occlusion, p_near_clr.eq_low, p_near_clr.eq_mid, p_near_clr.eq_high, p_near_clr.ceiling_refl_gain);
+    printf("[EDGE_CLR] valid=%d occ=%.3f eq=(%.3f,%.3f,%.3f) ceil_g=%.3f\n",
+           p_edge_clr.valid, p_edge_clr.occlusion, p_edge_clr.eq_low, p_edge_clr.eq_mid, p_edge_clr.eq_high, p_edge_clr.ceiling_refl_gain);
 
     // Verify DSP filter attenuates highs on occluded voice & produces delayed ceiling reflection
     MccRayVoiceDsp dsp{};
@@ -72,7 +81,10 @@ int main() {
     }
     printf("[DSP] processed occluded 4kHz tone, has_ceiling_refl=%d\n", has_refl);
 
-    bool ok = p_open.valid && p_wall.valid && p_far_clr.valid &&
+    bool ok = p_open.valid && p_wall.valid && p_far_clr.valid && p_near_clr.valid && p_edge_clr.valid &&
+              all_finite(p_open) && all_finite(p_wall) && all_finite(p_far_clr) &&
+              all_finite(p_near_clr) && all_finite(p_edge_clr) &&
+              (p_near_clr.occlusion > 0.99f) &&
               (p_open.occlusion > p_wall.occlusion) && (p_open.occlusion > p_far_clr.occlusion);
     api.shutdown();
     if (!ok) {

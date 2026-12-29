@@ -49,8 +49,7 @@ struct RayConfig {
     float diffraction_strength = 0.85f;
     float ceiling_refl_gain = 1.35f;
     float late_reverb_gain = 1.0f;
-    float env_clearance_m = 7.5f;       // Emitter-side ray t_near (meters) for geometry-embedded scenery/machines
-    float env_transition_m = 6.0f;      // Smooth spatial fade-in band (meters) past env_clearance_m
+    float env_clearance_m = 4.5f;       // 3D sphere radius (X,Y,Z meters) around embedded scenery/machine emitters
     // Live [Mixing] controls (hot-reloaded in ~200ms via MCCAudioTuner.exe!)
     float hf_clarity = 1.15f;           // 0.50..1.50 high-frequency air/clarity tilt
     float wall_lpf_hz = 2000.0f;        // 700..4000 Hz wall-muffling LPF target
@@ -96,7 +95,12 @@ static void logf(const char *fmt, ...) {
 }
 
 static inline float clampf(float v, float lo, float hi) {
+    if (!std::isfinite(v)) return lo;
     return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static inline float safe_finite(float v, float fb) {
+    return std::isfinite(v) ? v : fb;
 }
 
 static const char *game_short_name(int game_id) {
@@ -178,6 +182,7 @@ struct VoiceSlot {
     float                 ema_ceil = 0.0f;
     float                 ema_rt = 0.15f;
     bool                  ema_init = false;
+    bool                  ran_refl = false;
     IPLSource             ipl_source = nullptr;
     bool                  added_to_sim = false;
 };
@@ -262,8 +267,7 @@ static void load_ini_settings(const wchar_t *ini_path) {
     g_cfg.diffraction_strength  = clampf(rd_flt(L"DiffractionStrength", 0.85f), 0.0f, 1.5f);
     g_cfg.ceiling_refl_gain     = clampf(rd_flt(L"CeilingReflectionsGain", 1.35f), 0.0f, 2.5f);
     g_cfg.late_reverb_gain      = clampf(rd_flt(L"LateReverbGain", 1.0f), 0.0f, 2.5f);
-    g_cfg.env_clearance_m       = clampf(rd_flt(L"EnvClearanceM", 7.5f), 0.0f, 25.0f);
-    g_cfg.env_transition_m      = clampf(rd_flt(L"EnvTransitionM", 6.0f), 1.0f, 20.0f);
+    g_cfg.env_clearance_m       = clampf(rd_flt(L"EnvClearanceM", 4.5f), 0.0f, 25.0f);
     g_cfg.hf_clarity            = clampf(rd_flt_sec(L"Mixing", L"HighFreqClarity", 1.15f), 0.50f, 1.50f);
     g_cfg.wall_lpf_hz           = clampf(rd_flt_sec(L"Mixing", L"WallLpfCutoffHz", 2000.0f), 700.0f, 4000.0f);
     g_cfg.reverb_tone           = clampf(rd_flt_sec(L"Mixing", L"ReverbDamping", 0.82f), 0.20f, 1.00f);
@@ -285,10 +289,10 @@ static bool poll_ini_hot_reload() {
         fad.ftLastWriteTime.dwHighDateTime != g_ini_mtime.dwHighDateTime) {
         g_ini_mtime = fad.ftLastWriteTime;
         load_ini_settings(g_ini_path);
-        logf("[HOT_RELOAD] enabled=%d occ=%.2f minG=%.2f trans=%.2f diff=%.2f ceil=%.2f rev=%.2f envClr=%.1fm+%.1fm | mix: hf=%.2f lpf=%.0fHz tone=%.2f ovh=%.2f pres=%.2f",
+        logf("[HOT_RELOAD] enabled=%d occ=%.2f minG=%.2f trans=%.2f diff=%.2f ceil=%.2f rev=%.2f envClr=%.1fm | mix: hf=%.2f lpf=%.0fHz tone=%.2f ovh=%.2f pres=%.2f",
              g_cfg.enabled, g_cfg.occlusion_strength, g_cfg.occlusion_min_gain,
              g_cfg.transmission_strength, g_cfg.diffraction_strength,
-             g_cfg.ceiling_refl_gain, g_cfg.late_reverb_gain, g_cfg.env_clearance_m, g_cfg.env_transition_m,
+             g_cfg.ceiling_refl_gain, g_cfg.late_reverb_gain, g_cfg.env_clearance_m,
              g_cfg.hf_clarity, g_cfg.wall_lpf_hz, g_cfg.reverb_tone,
              g_cfg.overhead_reverb_mix, g_cfg.direct_presence);
         return true;
@@ -772,32 +776,50 @@ static DWORD WINAPI worker_proc(LPVOID) {
                     float clr = vs.clearance_m.load(std::memory_order_relaxed);
                     if (clr < 0.0f) clr = g_cfg.env_clearance_m;
 
+                    float tlx = lpos.x - epos.x, tly = lpos.y - epos.y, tlz = lpos.z - epos.z;
+                    float d_m = sqrtf(tlx*tlx + tly*tly + tlz*tlz);
                     IPLVector3 epos_ray;
+                    float occ_rad = 0.75f;
                     if (clr > 0.0f) {
-                        // Emitter-side ray clearance (t_near = clr): advance the ray origin clr meters
-                        // toward the listener so geometry housing the emitter (rocks, pillars, towers,
-                        // walls within clr meters of the emitter) CANNOT occlude it, while any geometry
-                        // PAST clr meters between the emitter and listener DOES occlude it!
-                        float tlx = lpos.x - epos.x, tly = lpos.y - epos.y, tlz = lpos.z - epos.z;
-                        float d_m = sqrtf(tlx*tlx + tly*tly + tlz*tlz);
-                        if (d_m > clr + 0.50f) {
+                        // Exact 3D sphere clearance (X, Y, and Z) of radius `clr` centered on emitter `epos`:
+                        //   - Any geometry INSIDE |P - epos| <= clr (rock/pillar/tower/wall/floor/ceiling
+                        //     housing the emitter) lies strictly behind the volumetric ball -> NEVER occludes!
+                        //   - Any geometry OUTSIDE |P - epos| > clr between the sphere surface and the
+                        //     listener DOES intersect the ray -> occludes accurately in X, Y, and Z!
+                        if (d_m > clr + 0.05f) {
                             float inv_d = 1.0f / d_m;
+                            float rem = d_m - clr;
+                            occ_rad = clampf(rem * 0.35f, 0.05f, 0.65f);
+                            float shift = clr + occ_rad;
                             epos_ray = {
-                                epos.x + tlx * inv_d * clr,
-                                epos.y + tly * inv_d * clr + 0.45f,
-                                epos.z + tlz * inv_d * clr
+                                epos.x + tlx * inv_d * shift,
+                                epos.y + tly * inv_d * shift,
+                                epos.z + tlz * inv_d * shift
                             };
                         } else {
-                            epos_ray = { lpos.x, lpos.y + 0.25f, lpos.z };
+                            // Listener is inside the 3D clearance sphere (|L - E| <= clr):
+                            // output forces raw_occ = 1.0f; keep source at true epos (NEVER on top of lpos!).
+                            epos_ray = epos;
+                            occ_rad = 0.35f;
                         }
                     } else {
                         // Normal voice: lift +0.35m upward so floor/terrain emitters don't self-occlude
                         // while preserving crisp cover occlusion behind thin walls & crates.
                         epos_ray = { epos.x, epos.y + 0.35f, epos.z };
+                        occ_rad = 0.75f;
                     }
 
+                    // NEVER run Steam Audio reflections when source is < 1.5m from listener
+                    // (prevents 1/r^2 division-by-zero NaN in iplSimulatorRunReflections!).
+                    float rdx = lpos.x - epos_ray.x, rdy = lpos.y - epos_ray.y, rdz = lpos.z - epos_ray.z;
+                    float ray_to_lis_m = sqrtf(rdx*rdx + rdy*rdy + rdz*rdz);
+                    bool can_refl = (ray_to_lis_m >= 1.5f);
+                    vs.ran_refl = can_refl;
+
                     IPLSimulationInputs in{};
-                    in.flags = (IPLSimulationFlags)(IPL_SIMULATIONFLAGS_DIRECT | IPL_SIMULATIONFLAGS_REFLECTIONS);
+                    in.flags = can_refl
+                        ? (IPLSimulationFlags)(IPL_SIMULATIONFLAGS_DIRECT | IPL_SIMULATIONFLAGS_REFLECTIONS)
+                        : IPL_SIMULATIONFLAGS_DIRECT;
                     in.directFlags = (IPLDirectSimulationFlags)(
                         IPL_DIRECTSIMULATIONFLAGS_OCCLUSION |
                         IPL_DIRECTSIMULATIONFLAGS_TRANSMISSION |
@@ -808,9 +830,7 @@ static DWORD WINAPI worker_proc(LPVOID) {
                     in.source.up     = { 0, 1, 0 };
                     in.source.right  = { 1, 0, 0 };
                     in.occlusionType = (g_cfg.occlusion_samples > 1) ? IPL_OCCLUSIONTYPE_VOLUMETRIC : IPL_OCCLUSIONTYPE_RAYCAST;
-                    // Wide 1.25m volumetric penumbra for environmental scenery so wall edges transition smoothly
-                    // instead of snapping abruptly; 0.75m for normal combat voices.
-                    in.occlusionRadius = (clr > 0.0f) ? 1.25f : 0.75f;
+                    in.occlusionRadius = occ_rad;
                     in.numOcclusionSamples = g_cfg.occlusion_samples;
                     in.numTransmissionRays = 2;
                     in.reverbScale[0] = in.reverbScale[1] = in.reverbScale[2] = 1.0f;
@@ -925,7 +945,9 @@ static DWORD WINAPI worker_proc(LPVOID) {
 
                     IPLSimulationOutputs out{};
                     iplSourceGetOutputs(vs.ipl_source,
-                        (IPLSimulationFlags)(IPL_SIMULATIONFLAGS_DIRECT | IPL_SIMULATIONFLAGS_REFLECTIONS),
+                        vs.ran_refl
+                            ? (IPLSimulationFlags)(IPL_SIMULATIONFLAGS_DIRECT | IPL_SIMULATIONFLAGS_REFLECTIONS)
+                            : IPL_SIMULATIONFLAGS_DIRECT,
                         &out);
 
                     // Never occlude near-player first-person weapons/footsteps/dialogue (< 2.2m from listener)
@@ -938,45 +960,49 @@ static DWORD WINAPI worker_proc(LPVOID) {
                     p.valid = 1;
                     float clr = vs.clearance_m.load(std::memory_order_relaxed);
                     if (clr < 0.0f) clr = g_cfg.env_clearance_m;
-                    float embree_occ = clampf(out.direct.occlusion, 0.0f, 1.0f);
+                    float embree_occ = clampf(safe_finite(out.direct.occlusion, 1.0f), 0.0f, 1.0f);
                     float raw_occ;
                     if (clr > 0.0f) {
-                        // Smooth cubic spatial ramp past clr over env_transition_m (default 7.5m..13.5m):
-                        // zero sudden cutoff when walking away from rocks/towers/machines!
-                        if (dist_m <= clr) {
-                            raw_occ = 1.0f;
-                        } else {
-                            float t = clampf((dist_m - clr) / fmaxf(1.0f, g_cfg.env_transition_m), 0.0f, 1.0f);
-                            float s = t * t * (3.0f - 2.0f * t);
-                            raw_occ = 1.0f - s * (1.0f - embree_occ);
-                        }
+                        // Exact 3D sphere boundary (X, Y, Z):
+                        // inside radius `clr` -> 100% clear; outside radius `clr` -> exact Embree occlusion
+                        // on geometry strictly outside the `clr`-meter 3D sphere!
+                        raw_occ = (dist_m <= clr + 0.05f) ? 1.0f : embree_occ;
                     } else {
                         raw_occ = (dist_m < 2.2f) ? 1.0f : embree_occ;
                     }
-                    // Smooth temporal EMA: silky ~300ms glide for environmental scenery (0.10),
-                    // crisp responsive ~80ms for combat/NPCs (0.38).
-                    float ema_alpha = (clr > 0.0f) ? 0.10f : 0.38f;
-                    if (!vs.ema_init) {
+                    // Smooth temporal EMA: ~200ms glide for environmental scenery (0.15),
+                    // crisp responsive ~80ms for combat/NPCs (0.38). Guard against sticky NaN.
+                    float ema_alpha = (clr > 0.0f) ? 0.15f : 0.38f;
+                    if (!vs.ema_init || !std::isfinite(vs.ema_occ)) {
                         vs.ema_occ = raw_occ;
                         vs.ema_init = true;
                     } else {
                         vs.ema_occ += (raw_occ - vs.ema_occ) * ema_alpha;
                     }
-                    float occ = vs.ema_occ;
+                    float occ = clampf(vs.ema_occ, 0.0f, 1.0f);
                     p.occlusion = occ;
                     for (int b = 0; b < 3; ++b) {
-                        p.transmission[b] = clampf(out.direct.transmission[b], 0.0f, 1.0f);
+                        p.transmission[b] = clampf(safe_finite(out.direct.transmission[b], 0.15f), 0.0f, 1.0f);
                     }
 
-                    // Live geometry-driven 3-band RT60 & multi-bounce reflection energy
-                    p.reverb_rt60[0] = clampf(out.reflections.reverbTimes[0], 0.06f, 4.0f);
-                    p.reverb_rt60[1] = clampf(out.reflections.reverbTimes[1], 0.06f, 4.0f);
-                    p.reverb_rt60[2] = clampf(out.reflections.reverbTimes[2], 0.06f, 4.0f);
+                    // Live geometry-driven 3-band RT60 & multi-bounce reflection energy (NaN-safe!)
+                    if (vs.ran_refl) {
+                        p.reverb_rt60[0] = clampf(safe_finite(out.reflections.reverbTimes[0], 0.25f), 0.06f, 4.0f);
+                        p.reverb_rt60[1] = clampf(safe_finite(out.reflections.reverbTimes[1], 0.25f), 0.06f, 4.0f);
+                        p.reverb_rt60[2] = clampf(safe_finite(out.reflections.reverbTimes[2], 0.20f), 0.06f, 4.0f);
+                    } else {
+                        float rt_fb = std::isfinite(vs.ema_rt) ? clampf(vs.ema_rt, 0.10f, 2.0f) : 0.25f;
+                        p.reverb_rt60[0] = p.reverb_rt60[1] = p.reverb_rt60[2] = rt_fb;
+                    }
                     float raw_rt = (p.reverb_rt60[0] + p.reverb_rt60[1] + p.reverb_rt60[2]) / 3.0f;
-                    vs.ema_rt += (raw_rt - vs.ema_rt) * 0.25f;
-                    float avg_rt = vs.ema_rt;
+                    if (!std::isfinite(vs.ema_rt)) vs.ema_rt = raw_rt;
+                    else vs.ema_rt += (raw_rt - vs.ema_rt) * 0.25f;
+                    float avg_rt = clampf(vs.ema_rt, 0.06f, 4.0f);
 
-                    float eq_e = (out.reflections.eq[0] * 0.25f + out.reflections.eq[1] * 0.45f + out.reflections.eq[2] * 0.30f);
+                    float eq0 = vs.ran_refl ? clampf(safe_finite(out.reflections.eq[0], 0.0f), 0.0f, 2.0f) : 0.0f;
+                    float eq1 = vs.ran_refl ? clampf(safe_finite(out.reflections.eq[1], 0.0f), 0.0f, 2.0f) : 0.0f;
+                    float eq2 = vs.ran_refl ? clampf(safe_finite(out.reflections.eq[2], 0.0f), 0.0f, 2.0f) : 0.0f;
+                    float eq_e = eq0 * 0.25f + eq1 * 0.45f + eq2 * 0.30f;
                     float room_e = clampf((avg_rt - 0.12f) / 0.90f, 0.0f, 1.0f);
                     float shared_room = clampf((eq_e * 2.8f + room_e) * 0.65f, 0.0f, 1.0f);
 
@@ -996,10 +1022,10 @@ static DWORD WINAPI worker_proc(LPVOID) {
                     float diffract = (1.0f - occ_eff) * clampf(shared_room * 0.48f, 0.0f, 0.42f) * g_cfg.diffraction_strength;
 
                     // Keep air absorption subtle (Halo already applies distance rolloff — avoids double-muffling!)
-                    float air_lo = clampf(out.direct.airAbsorption[0], 0.94f, 1.0f);
-                    float air_mi = clampf(out.direct.airAbsorption[1], 0.90f, 1.0f);
-                    float air_hi = clampf(out.direct.airAbsorption[2], 0.86f, 1.0f);
-                    float occ_amt = clampf((1.0f - occ_eff) * g_cfg.occlusion_strength, 0.0f, (clr > 0.0f) ? 0.78f : 1.0f);
+                    float air_lo = clampf(safe_finite(out.direct.airAbsorption[0], 1.0f), 0.94f, 1.0f);
+                    float air_mi = clampf(safe_finite(out.direct.airAbsorption[1], 1.0f), 0.90f, 1.0f);
+                    float air_hi = clampf(safe_finite(out.direct.airAbsorption[2], 1.0f), 0.86f, 1.0f);
+                    float occ_amt = clampf((1.0f - occ_eff) * g_cfg.occlusion_strength, 0.0f, 1.0f);
                     float tr_lo = (1.0f - occ_amt * (1.0f - p.transmission[0] * g_cfg.transmission_strength)) * air_lo;
                     float tr_mi = (1.0f - occ_amt * (1.0f - p.transmission[1] * g_cfg.transmission_strength) + diffract * 0.40f) * air_mi;
                     float tr_hi = (1.0f - occ_amt * (1.0f - p.transmission[2] * g_cfg.transmission_strength) + diffract * 0.25f) * air_hi;
@@ -1021,9 +1047,12 @@ static DWORD WINAPI worker_proc(LPVOID) {
                     float refl_keep = (occ > shared_room * 0.85f) ? occ : (shared_room * 0.85f);
                     float dist_fade = clampf(1.0f - (dist_m - 12.0f) / 18.0f, 0.0f, 1.0f);
                     float ind_gate = clampf((indoor_factor - 0.22f) / 0.55f, 0.0f, 1.0f);
-                    float raw_ceil = clampf(refl_e * g_cfg.ceiling_refl_gain * 0.34f * ind_gate * dist_fade * refl_keep, 0.0f, 0.42f);
-                    vs.ema_ceil += (raw_ceil - vs.ema_ceil) * 0.22f;
-                    p.ceiling_refl_gain = vs.ema_ceil;
+                    float raw_ceil = vs.ran_refl
+                        ? clampf(refl_e * g_cfg.ceiling_refl_gain * 0.34f * ind_gate * dist_fade * refl_keep, 0.0f, 0.42f)
+                        : 0.0f;
+                    if (!std::isfinite(vs.ema_ceil)) vs.ema_ceil = raw_ceil;
+                    else vs.ema_ceil += (raw_ceil - vs.ema_ceil) * 0.22f;
+                    p.ceiling_refl_gain = clampf(vs.ema_ceil, 0.0f, 0.42f);
 
                     // Physically anchored ceiling delay: listener ceiling probe + room RT60 blend
                     p.ceiling_refl_delay_ms = clampf(probe_delay_ms * 0.55f + (6.0f + avg_rt * 18.0f) * 0.45f, 7.0f, 56.0f);
